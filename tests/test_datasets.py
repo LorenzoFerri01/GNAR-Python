@@ -1,6 +1,7 @@
 import hashlib
 import io
 import json
+import zipfile
 from pathlib import Path
 
 import numpy as np
@@ -114,3 +115,125 @@ def test_real_cached_file():
     assert len(wm.edges) == 27079
     A, names = wm.adjacency()
     assert A.shape == (1068, 1068) and A.nnz == 2 * 27079
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# BTS flights
+# ----------------------------------------------------------------------------------------------------------------------
+
+def _fake_bts_zip(year: int, month: int) -> bytes:
+    """One month with 2 days: AAA-BBB flown 8 times (4 each way), BBB-CCC twice, DDD-EEE once; one cancelled flight."""
+    header = ",".join(f'"{c}"' for c in ["Year", "FlightDate", "Reporting_Airline", "Tail_Number", "Origin",
+                                          "OriginCityName", "OriginState", "Dest", "DestCityName", "DestState",
+                                          "CRSDepTime", "DepDelay", "ArrDelay", "Cancelled", "Diverted",
+                                          "Distance", ""])
+    city = {"AAA": ("Aville, AA", "AA"), "BBB": ("Bville, BB", "BB"), "CCC": ("Cville, CC", "CC"),
+            "DDD": ("Dville, DD", "DD"), "EEE": ("Eville, EE", "EE")}
+    rows = []
+
+    def add(day, o, d, dep, cancelled=0):
+        dd = "" if cancelled else f"{dep:.2f}"
+        rows.append(f'{year},{year}-{month:02d}-{day:02d},"XX","N1","{o}","{city[o][0]}","{city[o][1]}","{d}",'
+                    f'"{city[d][0]}","{city[d][1]}","0800",{dd},{dd},{cancelled:.2f},0.00,100.00,')
+
+    for day in (1, 2):
+        add(day, "AAA", "BBB", 10.0)
+        add(day, "AAA", "BBB", 20.0)
+        add(day, "BBB", "AAA", -5.0)
+        add(day, "BBB", "AAA", 0.0, cancelled=1 if day == 2 else 0)
+    add(1, "BBB", "CCC", 30.0)
+    add(2, "CCC", "BBB", 1.0)
+    add(1, "DDD", "EEE", 2.0)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr(f"On_Time_Reporting_Carrier_On_Time_Performance_(1987_present)_{year}_{month}.csv",
+                   header + "\n" + "\n".join(rows) + "\n")
+        z.writestr("readme.html", "<html></html>")
+    return buf.getvalue()
+
+
+@pytest.fixture
+def fake_bts(monkeypatch, tmp_path):
+    content = _fake_bts_zip(2023, 1)
+    monkeypatch.setattr(ds, "BTS_SHA256", {(2023, 1): hashlib.sha256(content).hexdigest()})
+    folder = tmp_path / "bts_ontime"
+    folder.mkdir()
+    (folder / ds.BTS_FILE_TEMPLATE.format(year=2023, month=1)).write_bytes(content)
+    return tmp_path, content
+
+
+class TestFlights:
+
+    def test_parse(self, fake_bts):
+        folder, _ = fake_bts
+        fl = ds.load_flights([(2023, 1)], folder, download=False)
+        assert len(fl.flights) == 11
+        assert list(fl.dates) == list(pd.to_datetime(["2023-01-01", "2023-01-02"]))
+        assert fl.flights["cancelled"].sum() == 1 and fl.flights["dep_delay"].isna().sum() == 1
+        assert fl.airports.loc["CCC", "city"] == "Cville, CC"
+        assert list(fl.airports.index) == ["AAA", "BBB", "CCC", "DDD", "EEE"]
+        src = json.loads((folder / "bts_ontime" / "SOURCE.json").read_text())
+        assert src["files"][ds.BTS_FILE_TEMPLATE.format(year=2023, month=1)]["pinned"]
+
+    def test_daily_delay(self, fake_bts):
+        fl = ds.load_flights([(2023, 1)], fake_bts[0], download=False)
+        delay, count = fl.daily_delay(["AAA", "BBB", "CCC"])
+        np.testing.assert_allclose(delay["AAA"], [15.0, 15.0])
+        np.testing.assert_allclose(delay["BBB"], [(-5.0 + 0.0 + 30.0) / 3, -5.0])     # cancelled flight excluded
+        assert np.isnan(delay.loc["2023-01-01", "CCC"]) and delay.loc["2023-01-02", "CCC"] == 1.0
+        assert count["BBB"].tolist() == [3, 1] and count["CCC"].tolist() == [0, 1]
+        dep = fl.daily_departures()
+        assert dep.loc[(pd.Timestamp("2023-01-02"), "BBB")].tolist() == [2, 1]
+
+    def test_routes_and_adjacency(self, fake_bts):
+        fl = ds.load_flights([(2023, 1)], fake_bts[0], download=False)
+        r = fl.routes()
+        assert r.iloc[0].tolist() == ["AAA", "BBB", 8]
+        assert set(map(tuple, r[["a", "b"]].to_numpy())) == {("AAA", "BBB"), ("BBB", "CCC"), ("DDD", "EEE")}
+        weeks = 2 / 7
+        A, names = fl.adjacency(min_flights_per_week=2 / weeks)                       # routes with >= 2 flights
+        assert list(names) == ["AAA", "BBB", "CCC"]                                   # DDD-EEE is a smaller component
+        np.testing.assert_array_equal(A.toarray(), [[0, 1, 0], [1, 0, 1], [0, 1, 0]])
+        A, names = fl.adjacency(min_flights_per_week=3 / weeks)
+        assert list(names) == ["AAA", "BBB"]
+        A, names = fl.adjacency(min_flights_per_week=1 / weeks, largest_component=False)
+        assert list(names) == ["AAA", "BBB", "CCC", "DDD", "EEE"]
+        A, names = fl.adjacency(min_flights_per_week=1 / weeks, airports=["AAA", "CCC", "DDD"])
+        assert A.shape == (0, 0) or list(names) == []                                  # no route among them
+
+    def test_checksum_mismatch_raises(self, fake_bts):
+        folder, content = fake_bts
+        (folder / "bts_ontime" / ds.BTS_FILE_TEMPLATE.format(year=2023, month=1)).write_bytes(content + b" ")
+        with pytest.raises(ValueError, match="checksum"):
+            ds.load_flights([(2023, 1)], folder, download=False)
+
+    def test_missing_without_download(self, tmp_path):
+        with pytest.raises(FileNotFoundError):
+            ds.load_flights([(2023, 1)], tmp_path, download=False)
+
+    def test_download_and_unpinned_month(self, monkeypatch, tmp_path):
+        pinned, unpinned = _fake_bts_zip(2023, 1), _fake_bts_zip(2022, 12)
+        monkeypatch.setattr(ds, "BTS_SHA256", {(2023, 1): hashlib.sha256(pinned).hexdigest()})
+        calls = []
+
+        def fake_urlopen(url, timeout):
+            calls.append(url)
+            return io.BytesIO(pinned if "2023_1." in url else unpinned)
+
+        monkeypatch.setattr(ds.urllib.request, "urlopen", fake_urlopen)
+        with pytest.warns(UserWarning, match="No pinned checksum"):
+            fl = ds.load_flights([(2022, 12), (2023, 1)], tmp_path)
+        assert len(calls) == 2 and len(fl.flights) == 22
+        files = json.loads((tmp_path / "bts_ontime" / "SOURCE.json").read_text())["files"]
+        name = ds.BTS_FILE_TEMPLATE.format(year=2022, month=12)
+        assert not files[name]["pinned"] and files[name]["sha256"] == hashlib.sha256(unpinned).hexdigest()
+        (tmp_path / "bts_ontime" / name).write_bytes(unpinned + b" ")                 # recorded checksum is enforced
+        with pytest.raises(ValueError, match="recorded"):
+            ds.load_flights([(2022, 12)], tmp_path, download=False)
+
+    def test_download_with_bad_pinned_checksum_is_not_saved(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(ds, "BTS_SHA256", {(2023, 1): "0" * 64})
+        monkeypatch.setattr(ds.urllib.request, "urlopen", lambda url, timeout: io.BytesIO(_fake_bts_zip(2023, 1)))
+        with pytest.raises(ValueError, match="Checksum mismatch"):
+            ds.load_flights([(2023, 1)], tmp_path)
+        assert list((tmp_path / "bts_ontime").glob("*.zip")) == []
