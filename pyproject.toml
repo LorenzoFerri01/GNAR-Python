@@ -18,6 +18,7 @@ dependencies = [
     "seaborn>=0.9.0",
     "pandas>=1.0.3",
     "scipy>=1.6.0",
+    "statsmodels>=0.14",
     "IPython>=7.19.0",
 ]
 
