@@ -9,6 +9,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import collections
+import tarfile
+import time
 import tempfile
 import urllib.request
 import warnings
@@ -388,3 +391,246 @@ def load_flights(months=BTS_DEFAULT_MONTHS, data_dir: str | os.PathLike | None =
                       raw[["Dest", "DestCityName", "DestState"]].set_axis(["airport", "city", "state"], axis=1)])
     airports = ends.drop_duplicates("airport", keep="last").set_index("airport").sort_index()
     return Flights(flights=flights, airports=airports, source=source)
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# Bluesky: follower network and user activity
+# ----------------------------------------------------------------------------------------------------------------------
+
+BLUESKY_RECORD = "14669616"                  # Zenodo record of version 3 (published 2025-01-16)
+BLUESKY_URL_TEMPLATE = "https://zenodo.org/records/" + BLUESKY_RECORD + "/files/{name}?download=1"
+BLUESKY_FILES = ("followers.csv.gz", "user_posts.tar.gz")
+# Checksums of the files as downloaded on 2026-11-20 (the Zenodo record lists the MD5s; SHA-256 computed locally).
+BLUESKY_MD5 = {"followers.csv.gz": "33eb37998142681ab0a993765c18b5cb",
+               "user_posts.tar.gz": "a8ea3b82b9c85485077fde935ddf1161"}
+BLUESKY_SHA256 = {
+    "followers.csv.gz": "24343cfd5db4567045a96d27dd6d58ec4b618644168bc36db70261edb7c05c42",
+    "user_posts.tar.gz": "2ca4c0e99ae9f92e11237362afc4b67475a43f33894b31a7f08780f253da88c2",
+}
+BLUESKY_KINDS = ("original", "reply", "repost")
+_BLUESKY_DERIVED_VERSION = 1                 # bump when the derived files change, to force a rebuild
+
+
+def _bluesky_source() -> dict:
+    return {
+        "dataset": "Bluesky Social Dataset (Failla & Rossetti), version 3",
+        "zenodo_record": f"https://zenodo.org/records/{BLUESKY_RECORD}",
+        "doi": "10.5281/zenodo.14669616",
+        "concept_doi": "10.5281/zenodo.11082878",
+        "reference": "Failla, A. & Rossetti, G. (2024). \"I'm in the Bluesky Tonight\": Insights from a year's worth of "
+                     "social data. PLOS ONE 19(11): e0310330. https://doi.org/10.1371/journal.pone.0310330",
+        "access": "open; pseudonymised personal data for research use (no licence stated on the record). Do not attempt "
+                  "to re-identify users.",
+        "notes": "Users can request removal under GDPR; the authors update the record when needed and restrict access to "
+                 "previous versions, so a later download may differ from the pinned checksums.",
+        "files": {n: {"url": BLUESKY_URL_TEMPLATE.format(name=n), "md5": BLUESKY_MD5[n],
+                      "sha256": BLUESKY_SHA256.get(n)} for n in BLUESKY_FILES},
+    }
+
+
+def _bluesky_raw(folder: Path, download: bool, verify: bool) -> None:
+    """Make sure the raw files are present (downloading them if allowed) and, if verify, match their pinned checksums."""
+    for name in BLUESKY_FILES:
+        path = folder / name
+        expected = BLUESKY_SHA256.get(name)
+        if not path.exists():
+            if not download:
+                raise FileNotFoundError(f"{path} not found and download=False.")
+            if expected is None:
+                raise ValueError(f"No pinned checksum for {name}: refusing to download it unverified.")
+            _download(BLUESKY_URL_TEMPLATE.format(name=name), path, expected)
+        elif verify and expected is not None and _sha256(path) != expected:
+            raise ValueError(f"{path} does not match the pinned checksum: the cached raw file was modified or corrupted, "
+                             "or the upstream record changed.")
+    provenance = folder / "SOURCE.json"
+    if not provenance.exists():
+        provenance.write_text(json.dumps(_bluesky_source(), indent=2))
+
+
+def _post_kind(rec: dict) -> int:
+    # 0 original (including quote posts), 1 reply, 2 repost
+    if rec.get("repost_from") is not None:
+        return 2
+    return 1 if rec.get("reply_to") is not None else 0
+
+
+def build_bluesky_counts(posts_path, followers_path, out_dir, progress: bool = False) -> dict:
+    """
+    Build the derived Bluesky files from the raw archives, in one streaming pass (the archive is never extracted).
+
+    Writes to out_dir:
+        counts_original.npz, counts_reply.npz, counts_repost.npz: sparse (users x days) CSR matrices of the number of
+            posts of each kind per user and UTC day. Rows are the anonymised user ids, columns the days in dates.csv.
+        follows.npz: sparse (users x users) CSR matrix, entry (u, v) = 1 if user u follows user v (self-follows dropped).
+        dates.csv: the days of the columns.
+        BUILD.json: what was read (checksums of the inputs, numbers of files, posts and problems found) and when.
+
+    Post kinds: a post is a repost if repost_from is set, otherwise a reply if reply_to is set, otherwise an original post
+    (quote posts count as original posts). The text of the posts is not used.
+
+    Returns the content of BUILD.json.
+    """
+    posts_path, followers_path, out_dir = Path(posts_path), Path(followers_path), Path(out_dir)
+    t0 = time.perf_counter()
+    chunks, buf = [], []                     # rows (user, day code, kind, count)
+    n_files = n_posts = n_bad = n_mismatch = 0
+    with tarfile.open(posts_path, "r|gz") as tar:
+        for member in tar:
+            if not member.isfile() or not member.name.endswith(".jsonl"):
+                continue
+            uid = int(Path(member.name).stem)
+            counter = collections.Counter()
+            for line in tar.extractfile(member):
+                if not line.strip():
+                    continue
+                try:
+                    rec = json.loads(line)
+                    day = int(rec["date"]) // 10000          # YYYYMMDDhhmm -> YYYYMMDD
+                except (ValueError, KeyError, TypeError):
+                    n_bad += 1
+                    continue
+                if rec.get("user_id") != uid:
+                    n_mismatch += 1
+                counter[day, _post_kind(rec)] += 1
+                n_posts += 1
+            buf.extend((uid, d, k, c) for (d, k), c in counter.items())
+            n_files += 1
+            if len(buf) > 5_000_000:
+                chunks.append(np.array(buf, dtype=np.int64)); buf = []
+            if progress and n_files % 200_000 == 0:
+                print(f"  {n_files:,} files, {n_posts:,} posts, {time.perf_counter() - t0:.0f}s", flush=True)
+    chunks.append(np.array(buf, dtype=np.int64).reshape(-1, 4))
+    rows = np.concatenate(chunks)
+    t_posts = time.perf_counter() - t0
+
+    follows = pd.read_csv(followers_path, header=None, names=["u", "v"], dtype=np.int32, engine="c")
+    n_self = int((follows["u"] == follows["v"]).sum())
+    follows = follows[follows["u"] != follows["v"]]
+    n_users = int(max(follows["u"].max(), follows["v"].max(), rows[:, 0].max() if len(rows) else -1)) + 1
+    F = sp.csr_array((np.ones(len(follows), dtype=np.int8), (follows["u"].to_numpy(), follows["v"].to_numpy())),
+                     shape=(n_users, n_users))
+    n_dup = len(follows) - F.nnz
+    F.data[:] = 1
+
+    codes = np.unique(rows[:, 1])
+    first, last = (pd.to_datetime(str(c), format="%Y%m%d") for c in (codes.min(), codes.max()))
+    dates = pd.date_range(first, last, freq="D", name="date")
+    day_of_code = pd.Series(np.arange(len(dates)), index=dates.strftime("%Y%m%d").astype(int))
+    col = day_of_code[rows[:, 1]].to_numpy()
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    totals = {}
+    for k, kind in enumerate(BLUESKY_KINDS):
+        sel = rows[:, 2] == k
+        M = sp.csr_array((rows[sel, 3].astype(np.int32), (rows[sel, 0], col[sel])), shape=(n_users, len(dates)))
+        sp.save_npz(out_dir / f"counts_{kind}.npz", M)
+        totals[kind] = int(M.sum())
+    sp.save_npz(out_dir / "follows.npz", F)
+    pd.DataFrame({"date": dates.strftime("%Y-%m-%d")}).to_csv(out_dir / "dates.csv", index=False)
+    build = {
+        "derived_version": _BLUESKY_DERIVED_VERSION,
+        "built": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "inputs": {p.name: {"sha256": _sha256(p)} for p in (posts_path, followers_path)},
+        "post_files": n_files, "posts": n_posts, "posts_by_kind": totals,
+        "unparseable_lines": n_bad, "posts_with_another_user_id": n_mismatch,
+        "users": n_users, "days": len(dates), "first_day": str(dates[0].date()), "last_day": str(dates[-1].date()),
+        "follow_edges": int(F.nnz), "self_follows_dropped": n_self, "duplicate_follows_dropped": int(n_dup),
+        "seconds": {"posts": round(t_posts, 1), "total": round(time.perf_counter() - t0, 1)},
+    }
+    (out_dir / "BUILD.json").write_text(json.dumps(build, indent=2))
+    return build
+
+
+@dataclass
+class Bluesky:
+    """
+    The Bluesky Social Dataset (version 3), reduced to daily activity counts and the follower network.
+
+    Attributes:
+        counts (dict): For each post kind ("original", "reply", "repost"), a sparse (users x days) CSR matrix of the
+            number of posts per user and UTC day. Row u is the user with anonymised id u.
+        dates (pd.DatetimeIndex): The days of the columns.
+        follows (sp.csr_array): Directed follower network, (u, v) = 1 if user u follows user v; self-follows dropped.
+        source (dict): Provenance (record, DOI, checksums, reference).
+        build (dict): How the derived files were built (see build_bluesky_counts).
+    """
+    counts: dict
+    dates: pd.DatetimeIndex
+    follows: sp.csr_array
+    source: dict = field(repr=False)
+    build: dict = field(repr=False)
+
+    @property
+    def n_users(self) -> int:
+        return self.follows.shape[0]
+
+    def activity(self, kinds=("original", "reply")) -> sp.csr_array:
+        """Sparse (users x days) matrix of the number of posts of the given kinds per user and day."""
+        return sum((self.counts[k] for k in kinds[1:]), self.counts[kinds[0]].copy()).tocsr()
+
+    def adjacency(self, users, largest_component: bool = True) -> tuple[sp.csr_array, np.ndarray, dict]:
+        """
+        Binary undirected follower network among the given users: i and j are linked if either follows the other
+        (A | A.T, restricted to users). Isolated users are removed.
+
+        Parameters:
+            users: Anonymised user ids.
+            largest_component (bool): Keep only the largest connected component.
+
+        Returns:
+            (A, ids, info): the CSR adjacency matrix, the user ids of its rows (a subset of users, in the given order),
+            and a dict with the number of users given, directed and undirected edges among them, isolated users and the
+            size of the largest weakly connected component.
+        """
+        users = np.asarray(users, dtype=np.int64)
+        F = self.follows[users][:, users].tocsr()
+        U = ((F + F.T) > 0).astype(np.float64).tocsr()
+        U.eliminate_zeros()
+        deg = np.asarray(U.sum(axis=1)).ravel()
+        _, labels = connected_components(U, directed=False)
+        lcc = labels == np.bincount(labels).argmax()
+        info = {"users": len(users), "directed_edges": int(F.nnz), "undirected_edges": int(U.nnz // 2),
+                "isolated": int((deg == 0).sum()), "largest_component": int(lcc.sum())}
+        keep = lcc if largest_component else deg > 0
+        return U[keep][:, keep].tocsr(), users[keep], info
+
+
+def load_bluesky(data_dir: str | os.PathLike | None = None, download: bool = True, verify: bool = False,
+                 progress: bool = True) -> Bluesky:
+    """
+    Load the Bluesky Social Dataset (Failla & Rossetti, PLOS ONE 2024; Zenodo record 14669616, version 3): the
+    anonymised follower network of about 4.1 million users and their daily numbers of original posts, replies and
+    reposts, from February 2023 to March 2024.
+
+    The raw files (followers.csv.gz, 0.5 GB, and user_posts.tar.gz, 19.5 GB) are cached unmodified in
+    data_dir/bluesky/ with a SOURCE.json provenance file, and their pinned SHA-256 checksums are checked when they are
+    downloaded and whenever the derived files are built. The derived files (sparse count matrices and the follower
+    network, see build_bluesky_counts) are built once, in about 10-15 minutes, into data_dir/bluesky/derived/ and reused
+    afterwards; they are rebuilt if they were made from different raw files or by an older version of this code.
+
+    The data are pseudonymised personal data: do not attempt to re-identify users.
+
+    Parameters:
+        data_dir: Cache directory. Defaults to $GNAR_DATA_DIR or ~/.cache/gnar.
+        download (bool): Download missing raw files. Defaults to True.
+        verify (bool): Also re-check the checksums of the raw files when the derived files already exist (slow: about
+            a minute for 20 GB). Defaults to False.
+        progress (bool): Print progress while building the derived files.
+    """
+    folder = Path(data_dir if data_dir is not None else default_data_dir()) / "bluesky"
+    derived = folder / "derived"
+    build_file = derived / "BUILD.json"
+    build = json.loads(build_file.read_text()) if build_file.exists() else None
+    pinned = {n: BLUESKY_SHA256.get(n) for n in BLUESKY_FILES}
+    current = (build is not None and build.get("derived_version") == _BLUESKY_DERIVED_VERSION
+               and all(build["inputs"].get(n, {}).get("sha256") == s for n, s in pinned.items()))
+    if not current or verify:
+        _bluesky_raw(folder, download, verify=True)
+    if not current:
+        if progress:
+            print("Building the derived Bluesky files (one pass over the 19.5 GB archive)...", flush=True)
+        build = build_bluesky_counts(folder / "user_posts.tar.gz", folder / "followers.csv.gz", derived, progress)
+    counts = {k: sp.csr_array(sp.load_npz(derived / f"counts_{k}.npz")) for k in BLUESKY_KINDS}
+    follows = sp.csr_array(sp.load_npz(derived / "follows.npz"))
+    dates = pd.DatetimeIndex(pd.read_csv(derived / "dates.csv")["date"], name="date")
+    return Bluesky(counts=counts, dates=dates, follows=follows, source=_bluesky_source(), build=build)

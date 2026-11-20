@@ -1,6 +1,8 @@
 import hashlib
 import io
+import gzip
 import json
+import tarfile
 import zipfile
 from pathlib import Path
 
@@ -237,3 +239,82 @@ class TestFlights:
         with pytest.raises(ValueError, match="Checksum mismatch"):
             ds.load_flights([(2023, 1)], tmp_path)
         assert list((tmp_path / "bts_ontime").glob("*.zip")) == []
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# Bluesky
+# ----------------------------------------------------------------------------------------------------------------------
+
+def _post(uid, date, reply=False, repost=False):
+    return {"post_id": 1, "user_id": uid, "instance": "x", "date": date, "text": "t", "langs": None,
+            "reply_to": 7 if reply else None, "repost_from": 9 if repost else None, "quotes": None}
+
+
+def _fake_bluesky(folder: Path) -> None:
+    """Users 0-4. User 1: 2 originals + 1 reply on 2024-01-01, 1 repost on 2024-01-03. User 2: one original on
+    2024-01-02 and a malformed line. User 4: one reply on 2024-01-03. Follows: 0->1, 1->0, 1->2, 2->3, 3->3 (self)."""
+    folder.mkdir(parents=True, exist_ok=True)
+    files = {
+        1: [_post(1, 202401010930), _post(1, 202401012359), _post(1, 202401011200, reply=True),
+            _post(1, 202401030000, repost=True)],
+        2: [_post(2, 202401021000)],
+        4: [_post(4, 202401030800, reply=True)],
+    }
+    with tarfile.open(folder / "user_posts.tar.gz", "w:gz") as tar:
+        d = tarfile.TarInfo("user_posts"); d.type = tarfile.DIRTYPE; tar.addfile(d)
+        for uid, posts in files.items():
+            lines = "\n".join(json.dumps(p) for p in posts) + "\n"
+            if uid == 2:
+                lines += "{not json\n"
+            data = lines.encode()
+            info = tarfile.TarInfo(f"user_posts/{uid}.jsonl"); info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    with gzip.open(folder / "followers.csv.gz", "wt") as fh:
+        fh.write("0,1\n1,0\n1,2\n2,3\n3,3\n")
+
+
+@pytest.fixture
+def fake_bluesky(monkeypatch, tmp_path):
+    folder = tmp_path / "bluesky"
+    _fake_bluesky(folder)
+    monkeypatch.setattr(ds, "BLUESKY_SHA256", {n: ds._sha256(folder / n) for n in ds.BLUESKY_FILES})
+    return tmp_path
+
+
+class TestBluesky:
+
+    def test_counts(self, fake_bluesky):
+        bs = ds.load_bluesky(fake_bluesky, download=False, progress=False)
+        assert list(bs.dates) == list(pd.to_datetime(["2024-01-01", "2024-01-02", "2024-01-03"]))
+        assert bs.n_users == 5
+        np.testing.assert_array_equal(bs.counts["original"].toarray()[1:3], [[2, 0, 0], [0, 1, 0]])
+        np.testing.assert_array_equal(bs.counts["reply"].toarray()[[1, 4]], [[1, 0, 0], [0, 0, 1]])
+        np.testing.assert_array_equal(bs.counts["repost"].toarray()[1], [0, 0, 1])
+        np.testing.assert_array_equal(bs.activity().toarray()[1], [3, 0, 0])            # reposts excluded by default
+        assert bs.build["posts"] == 6 and bs.build["unparseable_lines"] == 1
+        assert bs.build["posts_with_another_user_id"] == 0 and bs.build["self_follows_dropped"] == 1
+        assert bs.follows.nnz == 4 and bs.follows[0, 1] == 1 and bs.follows[1, 0] == 1 and bs.follows[2, 1] == 0
+        assert (fake_bluesky / "bluesky" / "SOURCE.json").exists()
+
+    def test_adjacency(self, fake_bluesky):
+        bs = ds.load_bluesky(fake_bluesky, download=False, progress=False)
+        A, ids, info = bs.adjacency([0, 1, 2, 4])
+        assert list(ids) == [0, 1, 2]                                                    # user 4 is isolated
+        np.testing.assert_array_equal(A.toarray(), [[0, 1, 0], [1, 0, 1], [0, 1, 0]])   # mutual follow -> one edge
+        assert info == {"users": 4, "directed_edges": 3, "undirected_edges": 2, "isolated": 1, "largest_component": 3}
+
+    def test_derived_files_are_reused(self, fake_bluesky, monkeypatch):
+        ds.load_bluesky(fake_bluesky, download=False, progress=False)
+        monkeypatch.setattr(ds, "build_bluesky_counts", lambda *a, **k: pytest.fail("rebuilt"))
+        bs = ds.load_bluesky(fake_bluesky, download=False, progress=False)
+        assert bs.counts["original"].sum() == 3
+
+    def test_rebuilt_when_raw_checksum_changes(self, fake_bluesky, monkeypatch):
+        ds.load_bluesky(fake_bluesky, download=False, progress=False)
+        monkeypatch.setitem(ds.BLUESKY_SHA256, "followers.csv.gz", "0" * 64)
+        with pytest.raises(ValueError, match="pinned checksum"):
+            ds.load_bluesky(fake_bluesky, download=False, progress=False)
+
+    def test_missing_without_download(self, tmp_path):
+        with pytest.raises(FileNotFoundError):
+            ds.load_bluesky(tmp_path, download=False, progress=False)
