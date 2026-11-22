@@ -25,6 +25,8 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest", "mypy"]
+# Pretrained forecasting model used as a benchmark in the example notebooks (pulls in PyTorch)
+benchmarks = ["chronos-forecasting>=2.0"]
 
 [tool.setuptools.packages.find]
 include = ["gnar*"]
