@@ -15,7 +15,8 @@ and, if the optional dependency chronos-forecasting is installed, the pretrained
 or with all nodes as one multivariate input).
 
 The module also estimates how much of the variance is signal rather than measurement noise, from two independent
-noisy measurements of the same quantity (split-half reliability).
+noisy measurements of the same quantity (split-half reliability), and tests whether one set of forecasts is more accurate
+than another (Diebold-Mariano; Clark-West for nested models), overall and by group of nodes (e.g. degree classes).
 """
 from __future__ import annotations
 
@@ -271,3 +272,104 @@ def comparison_table(Y, n_train: int, models: list, selected: str | None = None,
         table.loc["ceiling: signal share (split-half)"] = [np.nan, np.nan, reliability.pooled, np.nan]
     table.index.name = "model"
     return table
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# Tests of equal forecast accuracy, overall and by group of nodes
+# ----------------------------------------------------------------------------------------------------------------------
+
+def newey_west_t(d, lags: int | None = None) -> tuple[float, float]:
+    """
+    t statistic of the mean of the series d with a Newey-West (Bartlett kernel) long-run variance, and its two-sided
+    normal p-value. The default number of lags is floor(4 (n / 100)^(2/9)). A series with zero variance gives t = 0, p = 1.
+    """
+    from scipy.stats import norm
+    d = np.asarray(d, dtype=float)
+    n = len(d)
+    if lags is None:
+        lags = int(np.floor(4 * (n / 100) ** (2 / 9)))
+    dc = d - d.mean()
+    lrv = np.mean(dc ** 2) + 2 * sum((1 - l / (lags + 1)) * np.mean(dc[l:] * dc[:-l]) for l in range(1, lags + 1))
+    if lrv <= 0:
+        return 0.0, 1.0
+    t = float(d.mean() / np.sqrt(lrv / n))
+    return t, float(2 * norm.sf(abs(t)))
+
+
+def diebold_mariano(loss_a, loss_b, lags: int | None = None) -> tuple[float, float]:
+    """
+    Diebold-Mariano test of equal expected loss of two forecasts, from their per-period losses (e.g. squared errors,
+    summed over nodes). Returns (t, two-sided p); t > 0 means that forecast b has the smaller loss. With nested models
+    the test is conservative (Clark & McCracken 2001); see clark_west.
+    """
+    return newey_west_t(np.asarray(loss_a, dtype=float) - np.asarray(loss_b, dtype=float), lags)
+
+
+def clark_west(y, f_small, f_big, lags: int | None = None) -> tuple[float, float]:
+    """
+    Clark-West (2007) test of equal predictive accuracy for nested models: the small model's squared error minus the large
+    model's squared error adjusted for the noise of estimating the extra parameters,
+        f_t = sum_i [ (y - f_small)^2 - ( (y - f_big)^2 - (f_small - f_big)^2 ) ],
+    summed over the columns (nodes) of each period. Returns (t, one-sided p) for the alternative that the large model
+    forecasts better (t > 0).
+    """
+    from scipy.stats import norm
+    y, fs, fb = (np.asarray(z, dtype=float) for z in (y, f_small, f_big))
+    f = (y - fs) ** 2 - ((y - fb) ** 2 - (fs - fb) ** 2)
+    if f.ndim == 2:
+        f = f.sum(axis=1)
+    t, _ = newey_west_t(f, lags)
+    return t, float(norm.sf(t))
+
+
+def degree_groups(A, n_bins: int = 10, hub: bool = True, core: bool = True) -> dict:
+    """
+    Groups of nodes for a breakdown of forecast accuracy: degree classes of (nearly) equal size (ties broken by node
+    order), the largest hub and its neighbours, and the nodes of the maximum K-core. Returns {name: array of node indices}.
+    """
+    import networkx as nx
+    import scipy.sparse as sp
+    A = sp.csr_array(A)
+    deg = np.asarray(A.sum(axis=1)).ravel()
+    ranks = pd.Series(deg).rank(method="first").to_numpy()
+    classes = pd.qcut(ranks, n_bins, labels=False)
+    groups = {}
+    for c in range(n_bins):
+        idx = np.flatnonzero(classes == c)
+        groups[f"degree class {c + 1} ({deg[idx].min():.0f}-{deg[idx].max():.0f})"] = idx
+    if hub:
+        h = int(np.argmax(deg))
+        groups[f"largest hub (degree {deg[h]:.0f})"] = np.array([h])
+        groups["neighbours of the largest hub"] = np.sort(A[[h]].indices)
+    if core:
+        numbers = nx.core_number(nx.from_scipy_sparse_array(A))
+        kmax = max(numbers.values())
+        groups[f"max K-core (k = {kmax})"] = np.array(sorted(i for i, k in numbers.items() if k == kmax))
+    groups["all nodes"] = np.arange(A.shape[0])
+    return groups
+
+
+def group_comparison(Y, f_small, f_big, n_train: int, groups: dict, lags: int | None = None) -> pd.DataFrame:
+    """
+    Compare two sets of one-step forecasts of the test period (Y[n_train:]) group by group: the out-of-sample share of
+    variance explained by each (pooled over the group's nodes, against the training means), the gain of the large model
+    in percentage points, the Diebold-Mariano and Clark-West tests on the group's per-period losses (summed over its
+    nodes, so that correlation across nodes within a period is accounted for), and the share of the group's nodes whose
+    mean squared error is smaller with the large model.
+    """
+    Y = np.asarray(Y, dtype=float)
+    actual = Y[n_train:]
+    mu = Y[:n_train].mean(axis=0)
+    fs, fb = np.asarray(f_small, dtype=float), np.asarray(f_big, dtype=float)
+    es, eb, e0 = (actual - fs) ** 2, (actual - fb) ** 2, (actual - mu) ** 2
+    rows = {}
+    for name, idx in groups.items():
+        idx = np.asarray(idx)
+        base = e0[:, idx].sum()
+        r2s, r2b = 1 - es[:, idx].sum() / base, 1 - eb[:, idx].sum() / base
+        dm_t, dm_p = diebold_mariano(es[:, idx].sum(axis=1), eb[:, idx].sum(axis=1), lags)
+        cw_t, cw_p = clark_west(actual[:, idx], fs[:, idx], fb[:, idx], lags)
+        rows[name] = {"nodes": len(idx), "R2 small": r2s, "R2 large": r2b, "gain (points)": 100 * (r2b - r2s),
+                      "DM t": dm_t, "DM p": dm_p, "CW t": cw_t, "CW p (one-sided)": cw_p,
+                      "share of nodes improved": float(np.mean(eb[:, idx].mean(axis=0) < es[:, idx].mean(axis=0)))}
+    return pd.DataFrame.from_dict(rows, orient="index")

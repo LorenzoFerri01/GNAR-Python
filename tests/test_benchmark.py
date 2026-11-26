@@ -8,7 +8,8 @@ import pytest
 
 from gnar import KappaGNAR, NodewiseModel
 from gnar.benchmark import (ModelForecasts, _quantile_mean, ar_forecasts, arma11_forecasts, chronos_forecasts,
-                            comparison_table, n_train_for, nested_forecasts, oos_r2, split_half_reliability)
+                            clark_west, comparison_table, degree_groups, diebold_mariano, group_comparison, n_train_for,
+                            nested_forecasts, newey_west_t, oos_r2, split_half_reliability)
 from gnar.utils.graphs import powerlaw_configuration_graph
 
 
@@ -119,3 +120,61 @@ def test_chronos_smoke(data):
     for joint in (False, True):
         f = chronos_forecasts(Y, 55, joint=joint, device="cpu")
         assert f.forecasts.shape == (5, 5) and np.all(np.isfinite(f.forecasts))
+
+
+def test_newey_west_t():
+    rng = np.random.default_rng(0)
+    t, p = newey_west_t(np.zeros(50))
+    assert (t, p) == (0.0, 1.0)
+    # mean-zero white noise: |t| rarely large
+    ts = [newey_west_t(rng.standard_normal(300))[0] for _ in range(200)]
+    assert np.mean(np.abs(ts) > 1.96) < 0.12
+    # positively autocorrelated series: the Newey-West standard error is larger than the naive one
+    e = rng.standard_normal(2000)
+    d = np.empty_like(e); d[0] = e[0]
+    for i in range(1, len(e)):
+        d[i] = 0.7 * d[i - 1] + e[i]
+    d += 0.1
+    naive = d.mean() / (d.std() / np.sqrt(len(d)))
+    assert abs(newey_west_t(d)[0]) < abs(naive)
+
+
+def test_diebold_mariano_and_clark_west():
+    rng = np.random.default_rng(1)
+    T, N = 400, 20
+    x = rng.standard_normal((T, N))
+    y = 0.5 * x + rng.standard_normal((T, N))
+    small, big = np.zeros((T, N)), 0.5 * x
+    t, p = diebold_mariano(((y - small) ** 2).sum(axis=1), ((y - big) ** 2).sum(axis=1))
+    assert t > 5 and p < 1e-6                              # the large model is clearly better
+    t_cw, p_cw = clark_west(y, small, big)
+    assert t_cw > 5 and p_cw < 1e-6
+    # null: the large model only adds estimation noise; DM penalises it, CW corrects for it
+    noisy = small + 0.3 * rng.standard_normal((T, N))
+    y0 = rng.standard_normal((T, N))
+    t_dm0, _ = diebold_mariano(((y0 - small) ** 2).sum(axis=1), ((y0 - noisy) ** 2).sum(axis=1))
+    t_cw0, _ = clark_west(y0, small, noisy)
+    assert t_dm0 < -2 and abs(t_cw0) < 3
+
+
+def test_degree_groups():
+    star = nx.to_scipy_sparse_array(nx.star_graph(9), format="csr")          # node 0 is the centre
+    g = degree_groups(star, n_bins=2)
+    classes = [v for k, v in g.items() if k.startswith("degree class")]
+    assert sorted(np.concatenate(classes).tolist()) == list(range(10))
+    assert g["largest hub (degree 9)"].tolist() == [0]
+    assert g["neighbours of the largest hub"].tolist() == list(range(1, 10))
+    assert len(g["all nodes"]) == 10 and any(k.startswith("max K-core") for k in g)
+
+
+def test_group_comparison(data):
+    A, Y = data
+    n_train = n_train_for(len(Y))
+    fc, _, _ = nested_forecasts(A, Y, n_train)
+    tab = group_comparison(Y, fc["G"].forecasts, fc["K"].forecasts, n_train, degree_groups(A, n_bins=4))
+    allrow = tab.loc["all nodes"]
+    assert allrow["R2 small"] == pytest.approx(oos_r2(Y, fc["G"].forecasts, n_train))
+    assert allrow["R2 large"] == pytest.approx(oos_r2(Y, fc["K"].forecasts, n_train))
+    assert allrow["gain (points)"] == pytest.approx(100 * (allrow["R2 large"] - allrow["R2 small"]))
+    assert {"DM t", "CW t", "share of nodes improved"} <= set(tab.columns)
+    assert tab["nodes"].iloc[:4].sum() == A.shape[0]
