@@ -1,0 +1,674 @@
+"""
+Localisation of the extreme eigenvectors of the kappa-NAR network matrix W_kappa = D^{-kappa} A.
+
+In kappa-NAR, Phi = alpha I + (b / rho_kappa) W_kappa, so Phi and W_kappa have the same eigenvectors. W_kappa is not
+symmetric, but it is similar to S_kappa = D^{-kappa/2} A D^{-kappa/2}: if S_kappa u = s u, then v = D^{-kappa/2} u is a
+RIGHT eigenvector of W_kappa with the same eigenvalue. All eigenvectors here are right eigenvectors of W_kappa, normalised
+so that sum_i v_i^2 = 1 (the weight of node i is v_i^2).
+
+The mode of Phi that decays most slowly is the one with the largest |alpha + (b / rho_kappa) s|, so it comes from one of
+the two ends of the spectrum of S_kappa: the top (s = rho_kappa; always when alpha >= 0 and b > 0) or the bottom
+(s = s_min; possible when alpha < 0 or b < 0), see leading_end.
+
+Also: a fast erased configuration model with power-law degrees, the max K-core, degree-preserving rewiring, and a
+parallel finite-size scan over (gamma, kappa) on power-law graphs, in the sense of Castellano & Pastor-Satorras (2017).
+Graphs are unweighted and undirected (symmetric 0/1 scipy sparse arrays).
+
+Lorenz-curve measures of the top eigenvector (the slowest mode when alpha >= 0 and b > 0). With p_i = v_i^2 (sum 1):
+- the Lorenz curve y(x): the weight held by the heaviest fraction x of the nodes;
+- the concentration L = sum_r (p_(r) - 1/N) log10(N / r), with p_(1) >= p_(2) >= ... (concentration_L): 0 for a uniform
+  vector, about log10(N / m) for a vector spread evenly over m nodes. Up to a term of order log(N) / N it equals the mean
+  over weight levels y of log10(y / x(y)), the average horizontal gap in decades between the curve and the uniform line on
+  a log-x Lorenz plot;
+- dL = L - L(reference), with reference the mean-field vector p_i ~ k_i^{2(1 - kappa)} (mean_field_weights) or, for a
+  real graph, the node-wise mean eigenvector of degree-preserving rewirings;
+- the excess weight dw_S = w_S - w_S(reference) on a node set S: a hub star (hub + neighbours), the union of the stars of
+  the largest hubs, the max K-core (lorenz_measures), and the classes hub / multi-hub / core / below mean field built on
+  them (classify_localisation).
+"""
+from __future__ import annotations
+
+import os
+import time
+from multiprocessing import get_context
+
+import numpy as np
+import pandas as pd
+import scipy.sparse as sp
+from scipy.sparse.csgraph import connected_components
+from scipy.sparse.linalg import ArpackNoConvergence, eigsh
+
+from gnar.utils.graphs import powerlaw_degree_sequence
+
+__all__ = ["largest_component", "adjacency_from_edges", "erased_configuration_adjacency", "max_kcore",
+           "rewire_degree_preserving", "extreme_eigenpairs", "localisation_measures", "phi_extreme_eigenvalues",
+           "leading_end", "scan_powerlaw", "summarise_scan", "reference_graphs_measures", "mean_field_weights",
+           "lorenz_curve", "lorenz_index", "concentration_L", "half_weight_fraction", "lorenz_measures",
+           "classify_localisation", "scan_lorenz", "summarise_lorenz", "real_graph_lorenz", "LORENZ_X_LIN",
+           "LORENZ_X_LOG", "LOCALISATION_CLASSES"]
+
+DENSE_MAX_N = 2000          # below this size, eigenproblems are solved densely (exact, both ends at once)
+_THREAD_VARS = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS")
+
+
+# ------------------------------------------------------------------------------------------------------------- graphs
+def _csr(A) -> sp.csr_array:
+    return sp.csr_array(A, dtype=float)
+
+
+def _degrees(A) -> np.ndarray:
+    return np.asarray(A.sum(axis=1)).ravel()
+
+
+def largest_component(A) -> tuple[sp.csr_array, np.ndarray]:
+    """The subgraph of the largest connected component, and the indices of its nodes in A."""
+    A = _csr(A)
+    _, lab = connected_components(A, directed=False)
+    idx = np.flatnonzero(lab == np.bincount(lab).argmax())
+    return A[idx][:, idx].tocsr(), idx
+
+
+def adjacency_from_edges(i, j, n: int) -> sp.csr_array:
+    """Symmetric 0/1 adjacency of n nodes from edge lists i, j: self-loops dropped, repeated edges kept once."""
+    i, j = np.asarray(i), np.asarray(j)
+    keep = i != j
+    i, j = i[keep], j[keep]
+    A = sp.csr_array((np.ones(2 * len(i)), (np.r_[i, j], np.r_[j, i])), shape=(n, n))
+    A.sum_duplicates()
+    A.data[:] = 1.0
+    return A
+
+
+def erased_configuration_adjacency(n: int, gamma: float, k_min: int = 3, k_max: int | None = None,
+                                   seed=None) -> sp.csr_array:
+    """
+    Erased configuration model with power-law degrees, as gnar.utils.graphs.powerlaw_configuration_graph but without
+    networkx (fast up to millions of nodes): degrees from P(k) ~ k^-gamma on {k_min, ..., k_max}, stubs paired uniformly
+    at random, self-loops and multi-edges erased, largest connected component kept (so the result can have slightly
+    fewer than n nodes and a few degrees below k_min).
+
+    Params:
+        k_max: maximum degree. None means n - 1 (no cutoff); int(sqrt(n)) is the structural cutoff.
+        seed: anything accepted by np.random.default_rng.
+    """
+    rng = np.random.default_rng(seed)
+    deg = powerlaw_degree_sequence(n, gamma, k_min=k_min, k_max=n - 1 if k_max is None else k_max, rng=rng)
+    stubs = np.repeat(np.arange(n), deg)
+    rng.shuffle(stubs)
+    return largest_component(adjacency_from_edges(stubs[0::2], stubs[1::2], n))[0]
+
+
+def max_kcore(A) -> tuple[np.ndarray, int]:
+    """Nodes of the max K-core (the deepest non-empty k-core) and its k, by bisection on k with vectorised pruning."""
+    A = _csr(A)
+    deg = _degrees(A)
+
+    def core(k):
+        alive = deg >= k
+        while True:
+            new = alive & (A @ alive.astype(float) >= k)
+            if new.sum() == alive.sum():
+                return new
+            alive = new
+
+    lo, hi = 1, int(deg.max())
+    best = core(lo)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        c = core(mid)
+        if c.any():
+            lo, best = mid, c
+        else:
+            hi = mid - 1
+    return np.flatnonzero(best), lo
+
+
+def rewire_degree_preserving(A, swaps_per_edge: float = 10, seed=None, return_index: bool = False):
+    """
+    Maslov-Sneppen rewiring: repeated double edge swaps (a, b), (c, d) -> (a, d), (c, b), rejecting swaps that would
+    create self-loops or repeated edges, until swaps_per_edge * (number of edges) swaps have been accepted. Every node
+    keeps its degree exactly. Swaps are drawn in batches of disjoint edge pairs (a swap whose new edge also appears in
+    another swap of the same batch is rejected). Returns the largest connected component (rewiring can split the graph),
+    and with return_index=True also the indices in A of its nodes.
+    """
+    rng = np.random.default_rng(seed)
+    A = _csr(A)
+    n = A.shape[0]
+    T = sp.triu(A, 1).tocoo()
+    u, v = T.row.astype(np.int64), T.col.astype(np.int64)
+    E = len(u)
+    if E < 2:
+        out = largest_component(A)
+        return out if return_index else out[0]
+
+    def key(x, y):
+        return np.minimum(x, y) * n + np.maximum(x, y)
+
+    keys = np.sort(key(u, v))
+
+    def exists(k):
+        pos = np.minimum(np.searchsorted(keys, k), E - 1)
+        return keys[pos] == k
+
+    target, done, batch = swaps_per_edge * E, 0, max(1, E // 20)
+    while done < target:
+        e = rng.choice(E, size=2 * batch, replace=False)
+        e1, e2 = e[:batch], e[batch:]
+        flip = rng.random(batch) < 0.5                       # random orientation of the second edge
+        a, b = u[e1], v[e1]
+        c, d = np.where(flip, v[e2], u[e2]), np.where(flip, u[e2], v[e2])
+        k1, k2 = key(a, d), key(c, b)
+        ok = (a != d) & (c != b) & (k1 != k2) & ~exists(k1) & ~exists(k2)
+        cand = np.r_[k1[ok], k2[ok]]
+        uniq, cnt = np.unique(cand, return_counts=True)
+        dup = uniq[cnt > 1]
+        if len(dup):
+            ok &= ~(np.isin(k1, dup) | np.isin(k2, dup))
+        u[e1[ok]], v[e1[ok]] = a[ok], d[ok]
+        u[e2[ok]], v[e2[ok]] = c[ok], b[ok]
+        keys = np.sort(key(u, v))
+        done += int(ok.sum())
+    out = largest_component(adjacency_from_edges(u, v, n))
+    return out if return_index else out[0]
+
+
+# -------------------------------------------------------------------------------------------------------- eigenpairs
+def _symmetrised(A, deg, kappa) -> sp.csr_array:
+    h = deg ** (-kappa / 2)
+    return (sp.diags(h) @ A @ sp.diags(h)).tocsr()
+
+
+def _arpack(S, which, v0):
+    try:
+        val, vec = eigsh(S, k=1, which=which, v0=v0, tol=1e-9, maxiter=50000)
+    except ArpackNoConvergence:
+        val, vec = eigsh(S, k=1, which=which, v0=v0, tol=1e-7, ncv=min(S.shape[0] - 1, 80), maxiter=200000)
+    return float(val[0]), vec[:, 0]
+
+
+def _extreme_eigenvalue(S, end: str) -> float:
+    """Largest (end='top') or smallest (end='bottom') eigenvalue of a small or sparse symmetric matrix."""
+    m = S.shape[0]
+    if m == 1:
+        return float(S.toarray()[0, 0])
+    if m <= DENSE_MAX_N:
+        w = np.linalg.eigvalsh(S.toarray())
+        return float(w[-1] if end == "top" else w[0])
+    v0 = np.ones(m) if end == "top" else np.random.default_rng(0).standard_normal(m)
+    return _arpack(S, "LA" if end == "top" else "SA", v0)[0]
+
+
+def extreme_eigenpairs(A, kappa: float, ends=("top", "bottom")) -> dict:
+    """
+    The extreme eigenpairs of W_kappa = D^{-kappa} A, as {end: (s, v2)}: s the eigenvalue (rho_kappa for 'top', s_min
+    for 'bottom') and v2 the squared right eigenvector, normalised to sum 1. Dense for N <= DENSE_MAX_N, ARPACK otherwise.
+    For kappa = 1 the top pair is exact without computation: D^-1 A is row-stochastic, rho = 1 and v is uniform.
+    """
+    A = _csr(A)
+    deg = _degrees(A)
+    N = len(deg)
+    h = deg ** (-kappa / 2)
+    S = _symmetrised(A, deg, kappa)
+    out = {}
+    if N <= DENSE_MAX_N:
+        w, U = np.linalg.eigh(S.toarray())
+        pairs = {"top": (w[-1], U[:, -1]), "bottom": (w[0], U[:, 0])}
+    for end in ends:
+        if end == "top" and kappa == 1.0:
+            out[end] = (1.0, np.full(N, 1.0 / N))
+            continue
+        if N <= DENSE_MAX_N:
+            s, u = pairs[end]
+        elif end == "top":
+            s, u = _arpack(S, "LA", deg ** (1 - kappa / 2))        # positive start, close to the annealed guess
+        else:
+            s, u = _arpack(S, "SA", np.random.default_rng(0).standard_normal(N))
+        v2 = (h * u) ** 2
+        out[end] = (float(s), v2 / v2.sum())
+    return out
+
+
+def localisation_measures(A, kappas, ends=("top", "bottom")) -> pd.DataFrame:
+    """
+    For every kappa and end of the spectrum, how localised the extreme right eigenvector v of D^{-kappa} A is and where.
+
+    Graph-level columns (the same for every kappa): N, mean_deg, max_deg, k2k (= <d^2>/<d>), core_k (k of the max
+    K-core), f_star (fraction of nodes in the largest hub + its neighbours), f_core (fraction in the max K-core).
+    Per (kappa, end): eigenvalue s, rho (top eigenvalue), ratio = s / rho, ipr = sum v_i^4 (with sum v_i^2 = 1), eff_frac
+    = (1 / ipr) / N, w_star / w_core = weight of v^2 on the star / the max K-core, and r_star / r_core = |extreme
+    eigenvalue at the same end of the subgraph alone| / |s|, i.e. how much of the eigenvalue the subgraph produces on its
+    own (the matrix restricted to the subgraph, with full-graph degrees). The star keeps only the hub-neighbour edges, so
+    its spectrum is +-sqrt(sum_j q^-kappa d_j^-kappa) (q = hub degree).
+    """
+    A = _csr(A)
+    deg = _degrees(A)
+    N = len(deg)
+    hub = int(np.argmax(deg))
+    star = np.r_[hub, A[[hub]].indices]
+    core, core_k = max_kcore(A)
+    base = dict(N=N, mean_deg=deg.mean(), max_deg=deg.max(), k2k=np.mean(deg ** 2) / deg.mean(), core_k=core_k,
+                f_star=len(star) / N, f_core=len(core) / N)
+    rows = []
+    for kappa in kappas:
+        kappa = float(kappa)
+        pairs = extreme_eigenpairs(A, kappa, ends=tuple(dict.fromkeys(("top",) + tuple(ends))))
+        rho = pairs["top"][0]
+        lam_star = np.sqrt(np.sum(deg[hub] ** -kappa * deg[star[1:]] ** -kappa))
+        S_core = _symmetrised(A, deg, kappa)[core][:, core]
+        for end in ends:
+            s, v2 = pairs[end]
+            rows.append(dict(kappa=kappa, end=end, eigenvalue=s, rho=rho, ratio=s / rho, ipr=np.sum(v2 ** 2),
+                             eff_frac=1 / np.sum(v2 ** 2) / N, w_star=v2[star].sum(), w_core=v2[core].sum(),
+                             r_star=lam_star / abs(s), r_core=abs(_extreme_eigenvalue(S_core, end)) / abs(s), **base))
+    return pd.DataFrame(rows)
+
+
+def phi_extreme_eigenvalues(alpha, b, s_min_ratio):
+    """Eigenvalues of Phi = alpha I + (b / rho) W at the two ends of the spectrum of W: (alpha + b, alpha + b * s_min /
+    rho). s_min_ratio = s_min / rho (between -1 and 0). Every other eigenvalue of Phi lies between these two."""
+    alpha, b, r = np.asarray(alpha, float), np.asarray(b, float), np.asarray(s_min_ratio, float)
+    return alpha + b, alpha + b * r
+
+
+def leading_end(alpha, b, s_min_ratio):
+    """'top' or 'bottom': the end of the spectrum of S_kappa giving the eigenvalue of Phi with the largest modulus (the
+    slowest mode). 'top' whenever alpha >= 0 and b > 0. Ties go to 'top'. Works elementwise on arrays."""
+    top, bottom = phi_extreme_eigenvalues(alpha, b, s_min_ratio)
+    return np.where(np.abs(top) >= np.abs(bottom), "top", "bottom")
+
+
+# -------------------------------------------------------------------------------------------------------------- scans
+def _scan_task(task) -> pd.DataFrame:
+    n, gamma, rep, k_min, cutoff, kappas, ends, seed = task
+    ss = np.random.SeedSequence([seed, int(round(gamma * 1000)), n, rep, k_min])
+    k_max = None if cutoff == "none" else int(np.sqrt(n))
+    A = erased_configuration_adjacency(n, gamma, k_min=k_min, k_max=k_max, seed=np.random.default_rng(ss))
+    df = localisation_measures(A, kappas, ends)
+    df.insert(0, "rep", rep)
+    df.insert(0, "gamma", gamma)
+    df.insert(0, "n", n)
+    return df
+
+
+def _run_parallel(func, tasks, n_jobs, progress, label=""):
+    out, t0 = [], time.time()
+    if n_jobs == 1:
+        it = map(func, tasks)
+        pool = None
+    else:
+        saved = {k: os.environ.get(k) for k in _THREAD_VARS}
+        os.environ.update({k: "1" for k in _THREAD_VARS})            # one BLAS thread per worker (inherited at spawn)
+        try:
+            pool = get_context("spawn").Pool(n_jobs)
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        it = pool.imap_unordered(func, tasks, chunksize=1)
+    try:
+        step = max(1, len(tasks) // 20)
+        for i, res in enumerate(it, 1):
+            out.append(res)
+            if progress and (i % step == 0 or i == len(tasks)):
+                print(f"{label}{i}/{len(tasks)} done ({time.time() - t0:.0f} s)", flush=True)
+    finally:
+        if pool is not None:
+            pool.close()
+            pool.join()
+    return out
+
+
+def scan_powerlaw(gammas, kappas, sizes, reps: int, k_min: int = 3, cutoff: str = "none", ends=("top", "bottom"),
+                  n_jobs: int | None = None, seed: int = 0, progress: bool = True) -> pd.DataFrame:
+    """
+    Finite-size scan: for every gamma, size n and replicate, one erased configuration graph (localisation_measures on it
+    for all kappas, so the graphs are shared across kappa). cutoff: 'none' (k_max = n - 1) or 'sqrt' (k_max = sqrt(n)).
+    Runs in n_jobs processes (default: all CPUs but two); largest graphs first. Returns one row per (n, gamma, rep, kappa,
+    end); n is the requested size and N the size of the largest component actually analysed.
+    """
+    if cutoff not in ("none", "sqrt"):
+        raise ValueError("cutoff must be 'none' or 'sqrt'.")
+    n_jobs = n_jobs or max(1, (os.cpu_count() or 2) - 2)
+    kappas = [float(k) for k in kappas]
+    tasks = [(int(n), float(g), r, k_min, cutoff, kappas, tuple(ends), seed)
+             for n in sorted(sizes, reverse=True) for g in gammas for r in range(reps)]
+    out = _run_parallel(_scan_task, tasks, n_jobs, progress, label=f"[cutoff {cutoff}] ")
+    return pd.concat(out, ignore_index=True).sort_values(["end", "gamma", "n", "rep", "kappa"]).reset_index(drop=True)
+
+
+def summarise_scan(df: pd.DataFrame, n_fit_min: int = 10_000) -> pd.DataFrame:
+    """
+    One row per (end, gamma, kappa): tau = -slope of mean log IPR against mean log N over the sizes n >= n_fit_min
+    (IPR ~ N^-tau: 0 = localised on a finite set of nodes, 1 = spread over all), and at the largest size the means of
+    w_star, w_core, f_star, f_core, r_star, r_core, ratio and the geometric-mean IPR, plus the concentrations
+    c_star = log10(w_star / f_star), c_core = log10(w_core / f_core) and core_trivial (max K-core > half the graph).
+    """
+    keys = ["end", "gamma", "kappa"]
+    g = df.assign(log_ipr=np.log(df["ipr"]), log_N=np.log(df["N"]))
+    per = g.groupby(keys + ["n"], as_index=False)[["log_ipr", "log_N"]].mean()
+    fit = per[per["n"] >= n_fit_min]
+    tau = {k: (-np.polyfit(s["log_N"], s["log_ipr"], 1)[0] if len(s) >= 2 else np.nan)
+           for k, s in fit.groupby(keys)}
+    big = g[g["n"] == g["n"].max()]
+    out = big.groupby(keys).agg(ipr=("log_ipr", lambda s: float(np.exp(s.mean()))), eff_frac=("eff_frac", "mean"),
+                                w_star=("w_star", "mean"), w_core=("w_core", "mean"), f_star=("f_star", "mean"),
+                                f_core=("f_core", "mean"), r_star=("r_star", "mean"), r_core=("r_core", "mean"),
+                                ratio=("ratio", "mean"), core_k=("core_k", "mean"), N=("N", "mean")).reset_index()
+    out["tau"] = [tau.get(k, np.nan) for k in zip(out["end"], out["gamma"], out["kappa"])]
+    out["c_star"] = np.log10(out["w_star"].clip(lower=1e-300) / out["f_star"])
+    out["c_core"] = np.log10(out["w_core"].clip(lower=1e-300) / out["f_core"])
+    out["core_trivial"] = out["f_core"] > 0.5
+    return out
+
+
+# --------------------------------------------------------------------------------------------- real graphs vs nulls
+def _reference_task(task) -> pd.DataFrame:
+    model, rep, payload, kappas, ends, seed = task
+    rng = np.random.default_rng(np.random.SeedSequence([seed, rep, 0 if model == "rewired" else 1]))
+    if model == "real":
+        A = payload
+    elif model == "rewired":
+        A, swaps = payload
+        A = rewire_degree_preserving(A, swaps_per_edge=swaps, seed=rng)
+    else:
+        n, gamma, k_min = payload
+        A = erased_configuration_adjacency(n, gamma, k_min=k_min, k_max=None, seed=rng)
+    df = localisation_measures(A, kappas, ends)
+    df.insert(0, "rep", rep)
+    df.insert(0, "model", model)
+    return df
+
+
+def reference_graphs_measures(A, kappas, gamma: float, reps: int = 20, swaps_per_edge: float = 10,
+                              ends=("top", "bottom"), n_jobs: int | None = None, seed: int = 0,
+                              progress: bool = False) -> pd.DataFrame:
+    """
+    localisation_measures on a real graph A (model 'real') and on two families of reference graphs, reps each:
+    'rewired' = degree-preserving rewiring of A (same degrees, random wiring); 'powerlaw' = erased configuration model
+    with the same number of nodes, the same minimum degree, power-law exponent gamma and no degree cutoff.
+    """
+    A = _csr(A)
+    deg = _degrees(A)
+    n_jobs = n_jobs or max(1, (os.cpu_count() or 2) - 2)
+    kappas = [float(k) for k in kappas]
+    tasks = [("real", 0, A, kappas, tuple(ends), seed)]
+    tasks += [("rewired", r, (A, swaps_per_edge), kappas, tuple(ends), seed) for r in range(reps)]
+    tasks += [("powerlaw", r, (A.shape[0], float(gamma), int(deg.min())), kappas, tuple(ends), seed)
+              for r in range(reps)]
+    return pd.concat(_run_parallel(_reference_task, tasks, n_jobs, progress), ignore_index=True)
+
+
+# ------------------------------------------------------------------------------- Lorenz-curve measures (top end only)
+LORENZ_X_LIN = np.linspace(0.0, 1.0, 201)            # node fractions for the linear Lorenz plot
+LORENZ_X_LOG = np.geomspace(1e-6, 1.0, 361)          # node fractions for the log-x Lorenz plot
+LOCALISATION_CLASSES = ("hub", "multi-hub", "core", "below mean field", "none")
+_CURVE_KEYS = ("y_lin", "y_log", "ref_lin", "ref_log", "y_rel")
+
+
+def mean_field_weights(deg, kappa: float) -> np.ndarray:
+    """The mean-field (annealed) top eigenvector weights of D^{-kappa} A: p_i ~ k_i^{2(1 - kappa)}, normalised to sum 1.
+    (On an uncorrelated graph S_kappa is close to rank one with eigenvector u_i ~ k_i^{1 - kappa/2}, and v = D^{-kappa/2} u.)"""
+    q = np.asarray(deg, float) ** (2.0 * (1.0 - kappa))
+    return q / q.sum()
+
+
+def _norm(p) -> np.ndarray:
+    p = np.asarray(p, float)
+    return p / p.sum()
+
+
+def lorenz_curve(p, q=None) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Lorenz curve of the weights p relative to the reference weights q: nodes sorted by p_i / q_i (largest first), x the
+    cumulative share of q and y the cumulative share of p, both starting at 0. With q None (uniform), x is the fraction of
+    nodes, largest p first. p = q gives the bisector.
+    """
+    p = _norm(p)
+    q = np.full_like(p, 1.0 / len(p)) if q is None else _norm(q)
+    order = np.argsort(-(p / q), kind="stable")
+    return np.r_[0.0, np.cumsum(q[order])], np.r_[0.0, np.cumsum(p[order])]
+
+
+def lorenz_index(x, y) -> float:
+    """Twice the signed area between a Lorenz curve and the bisector: the Gini coefficient for a uniform reference."""
+    x, y = np.asarray(x, float), np.asarray(y, float)
+    return float(2.0 * np.sum((y[1:] + y[:-1] - x[1:] - x[:-1]) / 2.0 * np.diff(x)))
+
+
+def concentration_L(p) -> float:
+    """
+    L = sum_r (p_(r) - 1/N) log10(N / r), with p sorted in decreasing order and normalised to sum 1: the average, over
+    the weight, of log10(N / rank), minus the same for a uniform vector. 0 for a uniform vector; about log10(N / m) for a
+    vector spread evenly over m nodes (log10(N / e) for a single node). Equivalently, up to a term of order log(N) / N,
+    the mean over weight levels y in (0, 1) of log10(y / x(y)), x(y) being the fraction of nodes needed to collect y.
+    """
+    p = np.sort(_norm(p))[::-1]
+    N = len(p)
+    return float(np.sum((p - 1.0 / N) * np.log10(N / np.arange(1, N + 1))))
+
+
+def half_weight_fraction(p) -> float:
+    """N50 / N: the smallest fraction of nodes (heaviest first) holding at least half of the weight."""
+    p = np.sort(_norm(p))[::-1]
+    return (int(np.searchsorted(np.cumsum(p), 0.5)) + 1) / len(p)
+
+
+def _cum_at(p_desc, fractions) -> np.ndarray:
+    """Weight of the heaviest fraction x of the nodes, linearly interpolated between whole numbers of nodes."""
+    N = len(p_desc)
+    return np.interp(np.asarray(fractions) * N, np.arange(N + 1), np.r_[0.0, np.cumsum(p_desc)])
+
+
+def _hub_stars(A, n_hubs: int):
+    """The n_hubs largest hubs (by degree, ties by index) and their stars (hub + neighbours) as index arrays."""
+    deg = _degrees(A)
+    hubs = np.argsort(-deg, kind="stable")[:n_hubs]
+    return hubs, [np.r_[h, A[[h]].indices] for h in hubs]
+
+
+def _lorenz_row(p, q, N, stars, union, core, f_max, curves):
+    """Measures (and optionally curves) of one weight vector p against one reference q, for fixed node sets."""
+    p_desc, q_desc = np.sort(p)[::-1], np.sort(q)[::-1]
+    L, L_ref = concentration_L(p), concentration_L(q)
+    xr, yr = lorenz_curve(p, q)
+    row = dict(L=L, L_ref=L_ref, dL=L - L_ref, n50=half_weight_fraction(p), n50_ref=half_weight_fraction(q),
+               rel_index=lorenz_index(xr, yr))
+    excess = np.array([p[s].sum() - q[s].sum() for s in stars])
+    size = np.array([len(s) / N for s in stars])
+    row.update(f_hub=size[0], w_hub=p[stars[0]].sum(), dw_hub=excess[0])          # the largest hub's star
+    ok = size <= f_max
+    if ok.any():                                                                  # best star among the small enough
+        b = int(np.flatnonzero(ok)[np.argmax(excess[ok])])
+        row.update(star_rank=b + 1, f_star=size[b], w_star=p[stars[b]].sum(), dw_star=excess[b])
+    else:
+        row.update(star_rank=0, f_star=np.nan, w_star=np.nan, dw_star=np.nan)
+    m, nodes = union
+    if m > 0:
+        row.update(m_union=m, f_union=len(nodes) / N, w_union=p[nodes].sum(), dw_union=p[nodes].sum() - q[nodes].sum())
+    else:
+        row.update(m_union=0, f_union=np.nan, w_union=np.nan, dw_union=np.nan)
+    row.update(f_core=len(core) / N, w_core=p[core].sum(), dw_core=p[core].sum() - q[core].sum())
+    if not curves:
+        return row, None
+    cur = dict(y_lin=_cum_at(p_desc, LORENZ_X_LIN), y_log=_cum_at(p_desc, LORENZ_X_LOG),
+               ref_lin=_cum_at(q_desc, LORENZ_X_LIN), ref_log=_cum_at(q_desc, LORENZ_X_LOG),
+               y_rel=np.interp(LORENZ_X_LIN, xr, yr))
+    return row, {k: v.astype(np.float32) for k, v in cur.items()}
+
+
+def lorenz_measures(A, kappas, reference=None, weights=None, n_hubs: int = 20, f_max: float = 0.10,
+                    curves: bool = False):
+    """
+    Lorenz-curve measures of the top eigenvector of D^{-kappa} A, for every kappa.
+
+    p = squared right eigenvector (sum 1), computed unless given in weights (a sequence aligned with kappas). The reference
+    q is the mean-field vector (reference=None) or reference[i], a weight vector for kappas[i] (e.g. the mean eigenvector of
+    rewired graphs). Columns:
+      kappa, N, core_k; L, L_ref, dL = L - L_ref; n50, n50_ref (N50 / N); rel_index (2 x area between the Lorenz curve
+      of p relative to q and the bisector);
+      for node sets S, f_S (fraction of nodes), w_S (weight of p) and dw_S = w_S - (weight of q):
+        hub   = the largest hub and its neighbours (whatever its size);
+        star  = the hub star with the largest dw among the n_hubs largest hubs whose star has <= f_max of the nodes
+                (star_rank = its rank, 0 and NaN if none qualifies);
+        union = the stars of the m largest hubs together, m (m_union) the largest number <= n_hubs keeping the union
+                within f_max of the nodes (0 and NaN if even the largest star is too big);
+        core  = the max K-core.
+    With curves=True also returns a dict of float32 arrays, one row per kappa: y_lin / y_log = Lorenz curve of p at the node
+    fractions LORENZ_X_LIN / LORENZ_X_LOG, ref_lin / ref_log the same for q, y_rel = cumulative share of p at cumulative
+    shares LORENZ_X_LIN of q (nodes sorted by p / q).
+    """
+    A = _csr(A)
+    deg = _degrees(A)
+    N = len(deg)
+    _, stars = _hub_stars(A, n_hubs)
+    seen, m_ok = np.zeros(N, bool), 0
+    for m, s in enumerate(stars, start=1):
+        seen[s] = True
+        if seen.sum() > f_max * N:
+            break
+        m_ok = m
+    union = (m_ok, np.unique(np.concatenate(stars[:m_ok])) if m_ok else np.array([], int))
+    core, core_k = max_kcore(A)
+    rows, cur = [], {k: [] for k in _CURVE_KEYS}
+    for i, kappa in enumerate(kappas):
+        kappa = float(kappa)
+        p = _norm(weights[i]) if weights is not None else extreme_eigenpairs(A, kappa, ends=("top",))["top"][1]
+        q = mean_field_weights(deg, kappa) if reference is None else _norm(reference[i])
+        row, c = _lorenz_row(p, q, N, stars, union, core, f_max, curves)
+        rows.append(dict(kappa=kappa, N=N, core_k=core_k, **row))
+        if curves:
+            for k in _CURVE_KEYS:
+                cur[k].append(c[k])
+    df = pd.DataFrame(rows)
+    if not curves:
+        return df
+    return df, {k: np.stack(v) for k, v in cur.items()}
+
+
+def classify_localisation(df: pd.DataFrame, dL_cut: float = 0.1, dw_cut: float = 0.1, f_max: float = 0.10) -> pd.Series:
+    """
+    One class per row of lorenz_measures output:
+      'hub'              dL >= dL_cut and one star (<= f_max of the nodes) holds >= dw_cut of excess weight, at least as
+                         much as the max K-core;
+      'multi-hub'        dL >= dL_cut, no single star does, the union of the largest hubs' stars (<= f_max) does;
+      'core'             dL >= dL_cut, neither of the above, the max K-core (<= f_max) holds >= dw_cut of excess weight;
+      'below mean field' dL <= -dL_cut (the vector is less concentrated than the reference);
+      'none'             otherwise (within dL_cut of the reference, or a weak excess on no set).
+    NaN set measures (no qualifying set) never satisfy a condition.
+    """
+    above = df["dL"] >= dL_cut
+    core_ok = (df["f_core"] <= f_max) & (df["dw_core"] >= dw_cut)
+    core_dw = df["dw_core"].where(df["f_core"] <= f_max, -np.inf)
+    hub = above & (df["f_star"] <= f_max) & (df["dw_star"] >= dw_cut) & (df["dw_star"] >= core_dw)
+    multi = above & ~hub & (df["f_union"] <= f_max) & (df["dw_union"] >= dw_cut) & (df["dw_union"] >= core_dw)
+    core = above & ~hub & ~multi & core_ok
+    below = df["dL"] <= -dL_cut
+    return pd.Series(np.select([hub, multi, core, below], list(LOCALISATION_CLASSES[:4]), "none"), index=df.index)
+
+
+def _lorenz_scan_task(task):
+    n, gamma, rep, k_min, cutoff, kappas, n_hubs, f_max, seed = task
+    ss = np.random.SeedSequence([seed, int(round(gamma * 1000)), n, rep, k_min, 0 if cutoff == "none" else 1])
+    k_max = None if cutoff == "none" else int(np.sqrt(n))
+    A = erased_configuration_adjacency(n, gamma, k_min=k_min, k_max=k_max, seed=np.random.default_rng(ss))
+    df, cur = lorenz_measures(A, kappas, n_hubs=n_hubs, f_max=f_max, curves=True)
+    df.insert(0, "rep", rep)
+    df.insert(0, "gamma", gamma)
+    df.insert(0, "n", n)
+    df.insert(0, "cutoff", cutoff)
+    return df, cur
+
+
+def scan_lorenz(gammas, kappas, sizes, reps, k_min: int = 3, cutoffs=("sqrt", "none"), n_hubs: int = 20,
+                f_max: float = 0.10, n_jobs: int | None = None, seed: int = 0, progress: bool = True):
+    """
+    lorenz_measures (mean-field reference, with curves) on erased configuration graphs: for every cutoff ('sqrt': k_max =
+    sqrt(n); 'none': k_max = n - 1), size n, gamma and replicate, one graph shared by all kappas. reps is an int or a
+    dict {n: reps}. Runs in n_jobs processes (default: all CPUs but two), largest graphs first. Returns (df, curves): one
+    row of df per (cutoff, n, gamma, rep, kappa), plus a 'cls' column (classify_localisation with default cutoffs), and
+    curve arrays whose i-th row belongs to the i-th row of df.
+    """
+    for c in cutoffs:
+        if c not in ("none", "sqrt"):
+            raise ValueError("cutoffs must be 'none' or 'sqrt'.")
+    n_jobs = n_jobs or max(1, (os.cpu_count() or 2) - 2)
+    reps_of = (lambda n: reps[n]) if isinstance(reps, dict) else (lambda n: reps)
+    kappas = [float(k) for k in kappas]
+    tasks = [(c, int(n), float(g), r) for n in sorted(sizes, reverse=True) for c in cutoffs for g in gammas
+             for r in range(reps_of(n))]
+    tasks = [(n, g, r, k_min, c, kappas, n_hubs, f_max, seed) for c, n, g, r in tasks]
+    out = _run_parallel(_lorenz_scan_task, tasks, n_jobs, progress, label="[lorenz scan] ")
+    df = pd.concat([o[0] for o in out], ignore_index=True)
+    cur = {k: np.concatenate([o[1][k] for o in out]) for k in _CURVE_KEYS}
+    order = df.sort_values(["cutoff", "n", "gamma", "rep", "kappa"]).index.to_numpy()
+    df = df.loc[order].reset_index(drop=True)
+    df["cls"] = classify_localisation(df, f_max=f_max)
+    return df, {k: v[order] for k, v in cur.items()}
+
+
+def summarise_lorenz(df: pd.DataFrame, dL_cut: float = 0.1, dw_cut: float = 0.1, f_max: float = 0.10) -> pd.DataFrame:
+    """
+    One row per (cutoff, n, gamma, kappa) of a scan_lorenz table: graphs, means of L, L_ref, dL, the weights and excess
+    weights, the share of graphs in each class (classify_localisation with the given cutoffs), and 'cls', the class of the
+    majority of graphs ('none' if no class reaches half).
+    """
+    d = df.assign(cls=classify_localisation(df, dL_cut, dw_cut, f_max))
+    keys = ["cutoff", "n", "gamma", "kappa"]
+    num = ["N", "L", "L_ref", "dL", "w_hub", "w_star", "w_union", "w_core", "dw_hub", "dw_star", "dw_union", "dw_core",
+           "f_hub", "f_union", "f_core"]
+    out = d.groupby(keys)[num].mean()
+    out.insert(0, "graphs", d.groupby(keys).size())
+    shares = pd.crosstab([d[k] for k in keys], d["cls"], normalize="index")
+    for c in LOCALISATION_CLASSES:
+        out[f"share_{c}"] = shares[c] if c in shares else 0.0
+    top = out[[f"share_{c}" for c in LOCALISATION_CLASSES[:4]]]
+    out["cls"] = np.where(top.max(axis=1) >= 0.5, top.idxmax(axis=1).str[len("share_"):], "none")
+    return out.reset_index()
+
+
+def _real_task(task):
+    A, rep, kappas, swaps, seed = task
+    N = A.shape[0]
+    if rep < 0:
+        G, idx = A, np.arange(N)
+    else:
+        G, idx = rewire_degree_preserving(A, swaps_per_edge=swaps, return_index=True,
+                                          seed=np.random.default_rng(np.random.SeedSequence([seed, rep])))
+    P = np.zeros((len(kappas), N))
+    for i, kappa in enumerate(kappas):
+        P[i, idx] = extreme_eigenpairs(G, float(kappa), ends=("top",))["top"][1]
+    return rep, P
+
+
+def real_graph_lorenz(A, kappas, reps: int = 20, swaps_per_edge: float = 10, n_hubs: int = 20, f_max: float = 0.10,
+                      n_jobs: int | None = None, seed: int = 0, progress: bool = False) -> dict:
+    """
+    Lorenz-curve measures of a real graph against two references: the mean-field vector and the node-wise mean of the
+    top eigenvector over `reps` degree-preserving rewirings of A (Maslov-Sneppen, swaps_per_edge accepted swaps per edge;
+    every node keeps its degree, so the rewired eigenvectors can be averaged node by node; a node dropped from the largest
+    component of a rewired graph gets weight 0 there). Returns a dict:
+      'measures': lorenz_measures rows with a 'reference' column ('mean field' or 'rewired') and the class 'cls';
+      'curves': {reference: curve arrays, one row per kappa};
+      'rewired_L': L of each rewired graph's own eigenvector (columns rep, kappa, L): the spread of the null.
+    """
+    A = _csr(A)
+    kappas = [float(k) for k in kappas]
+    n_jobs = n_jobs or max(1, (os.cpu_count() or 2) - 2)
+    tasks = [(A, r, kappas, swaps_per_edge, seed) for r in range(-1, reps)]
+    out = dict(_run_parallel(_real_task, tasks, n_jobs, progress, label="[rewiring] "))
+    P_real = out[-1]
+    P_rw = np.stack([out[r] for r in range(reps)])                              # rep, kappa, node
+    q_rw = P_rw.mean(axis=0)
+    frames, curves = [], {}
+    for name, ref in (("mean field", None), ("rewired", q_rw)):
+        df, cur = lorenz_measures(A, kappas, reference=ref, weights=P_real, n_hubs=n_hubs, f_max=f_max, curves=True)
+        df.insert(0, "reference", name)
+        frames.append(df)
+        curves[name] = cur
+    measures = pd.concat(frames, ignore_index=True)
+    measures["cls"] = classify_localisation(measures, f_max=f_max)
+    rewired_L = pd.DataFrame([dict(rep=r, kappa=k, L=concentration_L(P_rw[r, i]))
+                              for r in range(reps) for i, k in enumerate(kappas)])
+    return dict(measures=measures, curves=curves, rewired_L=rewired_L)

@@ -1,0 +1,255 @@
+import networkx as nx
+import numpy as np
+import pandas as pd
+import pytest
+import scipy.sparse as sp
+
+from gnar.localisation import (adjacency_from_edges, erased_configuration_adjacency, extreme_eigenpairs,
+                               largest_component, leading_end, localisation_measures, max_kcore,
+                               phi_extreme_eigenvalues, reference_graphs_measures, rewire_degree_preserving,
+                               scan_powerlaw, summarise_scan)
+import gnar.localisation as loc
+
+
+def _adj(G):
+    return sp.csr_array(nx.to_scipy_sparse_array(G, format="csr"), dtype=float)
+
+
+def _deg(A):
+    return np.asarray(A.sum(axis=1)).ravel()
+
+
+def test_adjacency_from_edges_erases_loops_and_repeats():
+    A = adjacency_from_edges([0, 0, 1, 2, 2], [1, 1, 0, 2, 3], 4)
+    np.testing.assert_array_equal(A.toarray(), [[0, 1, 0, 0], [1, 0, 0, 0], [0, 0, 0, 1], [0, 0, 1, 0]])
+
+
+def test_erased_configuration_adjacency_is_simple_connected_and_reproducible():
+    A = erased_configuration_adjacency(3000, 2.5, k_min=3, seed=1)
+    assert (A != A.T).nnz == 0 and A.diagonal().sum() == 0 and set(np.unique(A.data)) == {1.0}
+    assert largest_component(A)[0].shape == A.shape
+    assert A.shape[0] > 2900 and np.median(_deg(A)) >= 3
+    B = erased_configuration_adjacency(3000, 2.5, k_min=3, seed=1)
+    assert (A != B).nnz == 0
+    C = erased_configuration_adjacency(3000, 2.5, k_min=3, k_max=int(np.sqrt(3000)), seed=1)
+    assert _deg(C).max() <= int(np.sqrt(3000))
+
+
+def test_max_kcore_finds_clique():
+    G = nx.complete_graph(6)
+    nx.add_path(G, [5, 6, 7, 8])               # a tail of degree <= 2 attached to the clique
+    G.add_edge(8, 0)
+    nodes, k = max_kcore(_adj(G))
+    assert k == 5 and set(nodes) == set(range(6))
+    assert k == max(nx.core_number(G).values())
+
+
+def test_max_kcore_matches_networkx_on_random_graph():
+    A = erased_configuration_adjacency(2000, 2.3, k_min=2, seed=3)
+    nodes, k = max_kcore(A)
+    core = nx.core_number(nx.from_scipy_sparse_array(A))
+    assert k == max(core.values())
+    assert set(nodes) == {i for i, c in core.items() if c == k}
+
+
+def test_rewiring_preserves_degrees_and_changes_edges():
+    A = erased_configuration_adjacency(2000, 2.5, k_min=3, seed=2)
+    B = rewire_degree_preserving(A, swaps_per_edge=5, seed=0)
+    if B.shape == A.shape:
+        np.testing.assert_array_equal(np.sort(_deg(A)), np.sort(_deg(B)))
+        assert A.multiply(B).sum() / A.sum() < 0.3
+    assert (B != B.T).nnz == 0 and B.diagonal().sum() == 0 and set(np.unique(B.data)) == {1.0}
+
+
+def _dense_reference(A, kappa):
+    d = _deg(A)
+    W = np.diag(d ** -kappa) @ A.toarray()
+    w, V = np.linalg.eig(W)
+    out = {}
+    for end, i in (("top", np.argmax(w.real)), ("bottom", np.argmin(w.real))):
+        v = np.abs(V[:, i].real) ** 2
+        out[end] = (w[i].real, v / v.sum())
+    return out
+
+
+@pytest.mark.parametrize("kappa", [0.0, 0.4, 1.0])
+def test_extreme_eigenpairs_dense_and_sparse_match_direct_eigendecomposition(kappa, monkeypatch):
+    A = erased_configuration_adjacency(400, 2.4, k_min=2, seed=5)
+    ref = _dense_reference(A, kappa)
+    for dense_max in (10_000, 10):                       # dense route, then forced ARPACK route
+        monkeypatch.setattr(loc, "DENSE_MAX_N", dense_max)
+        got = extreme_eigenpairs(A, kappa)
+        for end in ("top", "bottom"):
+            assert got[end][0] == pytest.approx(ref[end][0], rel=1e-7)
+            np.testing.assert_allclose(got[end][1], ref[end][1], atol=1e-7)
+
+
+def test_kappa_one_top_is_uniform_with_rho_one():
+    A = erased_configuration_adjacency(500, 2.2, k_min=2, seed=0)
+    s, v2 = extreme_eigenpairs(A, 1.0, ends=("top",))["top"]
+    assert s == 1.0
+    np.testing.assert_allclose(v2, 1 / A.shape[0])
+
+
+def test_measures_on_a_star():
+    A = _adj(nx.star_graph(9))                          # hub of degree 9, ten nodes, bipartite
+    m = localisation_measures(A, [0.0, 0.5], ends=("top", "bottom")).set_index(["kappa", "end"])
+    for kappa in (0.0, 0.5):
+        top, bot = m.loc[(kappa, "top")], m.loc[(kappa, "bottom")]
+        assert top["eigenvalue"] == pytest.approx(9 ** ((1 - kappa) / 2))     # sqrt(q^-k * q * 1)
+        assert bot["eigenvalue"] == pytest.approx(-top["eigenvalue"])
+        assert top["r_star"] == pytest.approx(1.0) and bot["r_star"] == pytest.approx(1.0)
+        assert top["w_star"] == pytest.approx(1.0) and top["f_star"] == pytest.approx(1.0)
+    v_hub = m.loc[(0.0, "top"), "ipr"]
+    assert v_hub == pytest.approx(0.5 ** 2 + 9 * (0.5 / 9) ** 2)               # half the weight on the hub
+
+
+def test_phi_ends_and_leading_end():
+    top, bottom = phi_extreme_eigenvalues(0.3, 0.6, -0.5)
+    assert top == pytest.approx(0.9) and bottom == pytest.approx(0.0)
+    assert leading_end(0.3, 0.6, -0.97) == "top"                # alpha >= 0, b > 0: always the top
+    assert leading_end(0.0, 0.6, -1.0) == "top"                 # tie on a bipartite graph goes to the top
+    assert leading_end(-0.6, 0.3, -0.5) == "bottom"             # 2|alpha| > b (1 - |s_min| / rho)
+    assert leading_end(-0.05, 0.6, -0.5) == "top"
+    assert leading_end(0.3, -0.6, -0.9) == "bottom"             # b < 0: 0.3 + 0.54 = 0.84 > |0.3 - 0.6|
+    np.testing.assert_array_equal(leading_end(np.array([0.3, -0.6]), np.array([0.6, 0.3]), -0.5), ["top", "bottom"])
+
+
+def test_scan_and_summary_small():
+    df = scan_powerlaw([2.5, 3.5], [0.0, 1.0], sizes=[300, 1000, 3000], reps=2, k_min=3, n_jobs=1, progress=False)
+    assert len(df) == 2 * 3 * 2 * 2 * 2
+    s = summarise_scan(df, n_fit_min=300)
+    assert len(s) == 2 * 2 * 2
+    top1 = s[(s["end"] == "top") & (s["kappa"] == 1.0)]
+    np.testing.assert_allclose(top1["tau"], 1.0, atol=0.02)    # uniform eigenvector: IPR = 1/N exactly
+    np.testing.assert_allclose(top1["ratio"], 1.0)
+    assert (s.loc[s["end"] == "bottom", "ratio"] < 0).all()
+    hub = s[(s["end"] == "top") & (s["kappa"] == 0.0) & (s["gamma"] == 3.5)]
+    assert float(hub["tau"].iloc[0]) < 0.5                     # hub regime: stays localised
+
+
+def test_scan_parallel_matches_serial():
+    kw = dict(gammas=[2.5], kappas=[0.0, 0.5], sizes=[500], reps=2, k_min=3, progress=False)
+    a = scan_powerlaw(n_jobs=1, **kw)
+    b = scan_powerlaw(n_jobs=2, **kw)
+    np.testing.assert_allclose(a["ipr"].to_numpy(), b["ipr"].to_numpy())
+
+
+def test_reference_graphs_measures_small():
+    A = erased_configuration_adjacency(400, 2.5, k_min=2, seed=7)
+    df = reference_graphs_measures(A, [0.0, 1.0], gamma=2.5, reps=2, swaps_per_edge=2, n_jobs=1)
+    assert set(df["model"]) == {"real", "rewired", "powerlaw"}
+    assert len(df) == (1 + 2 + 2) * 2 * 2
+    real = df[df["model"] == "real"]
+    assert (real["N"] == A.shape[0]).all()
+
+
+# ------------------------------------------------------------------------------------------------- Lorenz measures
+from gnar.localisation import (LORENZ_X_LIN, classify_localisation, concentration_L, half_weight_fraction,
+                               lorenz_curve, lorenz_index, lorenz_measures, mean_field_weights, real_graph_lorenz,
+                               scan_lorenz, summarise_lorenz)
+
+
+def test_concentration_L_reference_values():
+    N = 10_000
+    assert concentration_L(np.ones(N)) == pytest.approx(0.0, abs=1e-12)
+    single = np.zeros(N)
+    single[17] = 1.0
+    assert concentration_L(single) == pytest.approx(np.log10(N / np.e), abs=0.01)
+    even = np.zeros(N)
+    even[:100] = 1.0                                          # spread evenly over m = 100 nodes
+    assert concentration_L(even) == pytest.approx(np.log10(N / 100), abs=0.02)
+    rng = np.random.default_rng(0)
+    p = rng.exponential(size=N)
+    assert concentration_L(p) == pytest.approx(concentration_L(rng.permutation(p)))   # order of the nodes is irrelevant
+
+
+def test_concentration_L_matches_integral_definition():
+    """L equals the mean over weight levels y of log10(y / x(y)), up to the exact constant c_N - log10(e)."""
+    rng = np.random.default_rng(1)
+    N = 2000
+    p = rng.pareto(1.5, N) + 0.01
+    p /= p.sum()
+    C = np.cumsum(np.sort(p)[::-1])
+    y = (np.arange(400_000) + 0.5) / 400_000
+    x = (np.minimum(np.searchsorted(C, y), N - 1) + 1) / N
+    integral = np.mean(np.log10(y / x))
+    c_N = np.mean(np.log10(N / np.arange(1, N + 1)))
+    assert integral == pytest.approx(concentration_L(p) + c_N - np.log10(np.e), abs=2e-4)
+
+
+def test_lorenz_curve_and_index():
+    rng = np.random.default_rng(2)
+    p = rng.exponential(size=500)
+    x, y = lorenz_curve(p, p)                                 # relative to itself: the bisector
+    np.testing.assert_allclose(x, y)
+    assert lorenz_index(x, y) == pytest.approx(0.0, abs=1e-12)
+    x, y = lorenz_curve(p)                                    # uniform reference: x = fraction of nodes
+    np.testing.assert_allclose(x, np.arange(501) / 500)
+    assert np.all(np.diff(y) >= 0) and y[-1] == pytest.approx(1.0) and 0 < lorenz_index(x, y) < 1
+    assert half_weight_fraction(np.ones(10)) == pytest.approx(0.5)
+    assert half_weight_fraction([0.6, 0.2, 0.2]) == pytest.approx(1 / 3)
+
+
+def test_mean_field_weights():
+    deg = np.array([1, 2, 4, 8])
+    np.testing.assert_allclose(mean_field_weights(deg, 1.0), 0.25)
+    np.testing.assert_allclose(mean_field_weights(deg, 0.0), deg ** 2 / np.sum(deg ** 2))
+
+
+def test_lorenz_measures_hub_regime_and_kappa_one():
+    A = erased_configuration_adjacency(20_000, 3.6, k_min=3, k_max=int(np.sqrt(20_000)), seed=4)
+    df, cur = lorenz_measures(A, [0.0, 1.0], curves=True)
+    df["cls"] = classify_localisation(df)
+    hub, flat = df.iloc[0], df.iloc[1]
+    assert hub["cls"] == "hub" and hub["dL"] > 1 and hub["w_star"] > 0.8 and hub["f_star"] < 0.05
+    assert flat["cls"] == "none"
+    for col in ("L", "L_ref", "dL", "dw_hub", "dw_star", "dw_union", "dw_core"):
+        assert flat[col] == pytest.approx(0.0, abs=1e-9)         # kappa = 1: eigenvector = mean field = uniform
+    assert hub["m_union"] >= 1 and hub["f_union"] <= 0.10
+    assert cur["y_lin"].shape == (2, len(LORENZ_X_LIN))
+    np.testing.assert_allclose(cur["y_lin"][:, -1], 1.0, atol=1e-6)
+    np.testing.assert_allclose(cur["y_lin"][1], LORENZ_X_LIN, atol=1e-6)         # uniform: the bisector
+    np.testing.assert_allclose(cur["y_rel"][1], LORENZ_X_LIN, atol=1e-6)
+
+
+def test_classify_localisation_rules():
+    base = dict(dL=0.5, f_star=0.01, dw_star=0.0, f_union=0.05, dw_union=0.0, f_core=0.02, dw_core=0.0)
+    rows = [dict(base, dw_star=0.3),                              # hub
+            dict(base, dw_star=0.05, dw_union=0.2),               # multi-hub
+            dict(base, dw_core=0.2),                              # core
+            dict(base, dw_star=0.3, dw_core=0.4),                 # core beats the star
+            dict(base, dL=-0.3),                                  # below mean field
+            dict(base, dL=0.05, dw_star=0.3),                     # within the reference: no class
+            dict(base, dw_star=0.3, f_star=0.2),                  # star too big
+            dict(base, dw_star=np.nan, f_star=np.nan, dw_union=0.2)]   # no qualifying star -> multi-hub
+    got = list(classify_localisation(pd.DataFrame(rows)))
+    assert got == ["hub", "multi-hub", "core", "core", "below mean field", "none", "none", "multi-hub"]
+
+
+def test_scan_lorenz_and_summary():
+    df, cur = scan_lorenz([2.5, 3.5], [0.0, 1.0], sizes=[500, 1000], reps={500: 2, 1000: 1}, n_jobs=1, progress=False)
+    assert len(df) == 2 * 2 * (2 + 1) * 2                        # cutoffs x gammas x graphs x kappas
+    assert all(v.shape[0] == len(df) for v in cur.values())
+    i = df.index[(df["kappa"] == 1.0)]
+    np.testing.assert_allclose(cur["y_lin"][i], np.tile(LORENZ_X_LIN, (len(i), 1)), atol=1e-6)
+    assert (df.loc[i, "cls"] == "none").all()
+    s = summarise_lorenz(df)
+    assert len(s) == 2 * 2 * 2 * 2 and set(s["cls"]) <= set(["hub", "multi-hub", "core", "below mean field", "none"])
+    np.testing.assert_allclose(s.filter(like="share_").sum(axis=1), 1.0)
+    b = scan_lorenz([2.5], [0.0, 0.5], sizes=[500], reps=2, cutoffs=("sqrt",), n_jobs=2, progress=False)[0]
+    a = scan_lorenz([2.5], [0.0, 0.5], sizes=[500], reps=2, cutoffs=("sqrt",), n_jobs=1, progress=False)[0]
+    np.testing.assert_allclose(a["L"].to_numpy(), b["L"].to_numpy())
+
+
+def test_rewire_return_index_and_real_graph_lorenz():
+    A = erased_configuration_adjacency(400, 2.5, k_min=3, seed=7)
+    B, idx = rewire_degree_preserving(A, swaps_per_edge=2, seed=0, return_index=True)
+    np.testing.assert_array_equal(_deg(B), _deg(A)[idx])
+    out = real_graph_lorenz(A, [0.0, 1.0], reps=3, swaps_per_edge=2, n_jobs=1)
+    m = out["measures"]
+    assert set(m["reference"]) == {"mean field", "rewired"} and len(m) == 4
+    assert len(out["rewired_L"]) == 3 * 2
+    flat = m[m["kappa"] == 1.0]
+    np.testing.assert_allclose(flat["dL"], 0.0, atol=1e-9)
+    assert out["curves"]["rewired"]["y_rel"].shape == (2, len(LORENZ_X_LIN))
