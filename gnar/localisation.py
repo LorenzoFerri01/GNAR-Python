@@ -468,6 +468,22 @@ def _hub_stars(A, n_hubs: int):
     return hubs, [np.r_[h, A[[h]].indices] for h in hubs]
 
 
+def _node_sets(A, n_hubs: int, f_max: float):
+    """The node sets of lorenz_measures: the stars of the n_hubs largest hubs, the union (m, nodes) of as many of the
+    largest stars as fit within f_max of the nodes, and the max K-core with its K."""
+    N = A.shape[0]
+    _, stars = _hub_stars(A, n_hubs)
+    seen, m_ok = np.zeros(N, bool), 0
+    for m, s in enumerate(stars, start=1):
+        seen[s] = True
+        if seen.sum() > f_max * N:
+            break
+        m_ok = m
+    union = (m_ok, np.unique(np.concatenate(stars[:m_ok])) if m_ok else np.array([], int))
+    core, core_k = max_kcore(A)
+    return stars, union, core, core_k
+
+
 def _lorenz_row(p, q, N, stars, union, core, f_max, curves):
     """Measures (and optionally curves) of one weight vector p against one reference q, for fixed node sets."""
     p_desc, q_desc = np.sort(p)[::-1], np.sort(q)[::-1]
@@ -522,15 +538,7 @@ def lorenz_measures(A, kappas, reference=None, weights=None, n_hubs: int = 20, f
     A = _csr(A)
     deg = _degrees(A)
     N = len(deg)
-    _, stars = _hub_stars(A, n_hubs)
-    seen, m_ok = np.zeros(N, bool), 0
-    for m, s in enumerate(stars, start=1):
-        seen[s] = True
-        if seen.sum() > f_max * N:
-            break
-        m_ok = m
-    union = (m_ok, np.unique(np.concatenate(stars[:m_ok])) if m_ok else np.array([], int))
-    core, core_k = max_kcore(A)
+    stars, union, core, core_k = _node_sets(A, n_hubs, f_max)
     rows, cur = [], {k: [] for k in _CURVE_KEYS}
     for i, kappa in enumerate(kappas):
         kappa = float(kappa)
@@ -651,7 +659,11 @@ def real_graph_lorenz(A, kappas, reps: int = 20, swaps_per_edge: float = 10, n_h
     component of a rewired graph gets weight 0 there). Returns a dict:
       'measures': lorenz_measures rows with a 'reference' column ('mean field' or 'rewired') and the class 'cls';
       'curves': {reference: curve arrays, one row per kappa};
-      'rewired_L': L of each rewired graph's own eigenvector (columns rep, kappa, L): the spread of the null.
+      'rewired_L': L of each rewired graph's own eigenvector (columns rep, kappa, L): the spread of the null;
+      'rewired_curves': Lorenz curve of each rewired graph's own eigenvector at the node fractions LORENZ_X_LOG,
+                        float32 array (rep, kappa, point);
+      'rewired_sets': weight that each rewired eigenvector puts on the real graph's node sets: 'stars' (rep, kappa, hub
+                      rank - 1, for the n_hubs largest hubs of the real graph), 'union' and 'core' (rep, kappa).
     """
     A = _csr(A)
     kappas = [float(k) for k in kappas]
@@ -671,4 +683,10 @@ def real_graph_lorenz(A, kappas, reps: int = 20, swaps_per_edge: float = 10, n_h
     measures["cls"] = classify_localisation(measures, f_max=f_max)
     rewired_L = pd.DataFrame([dict(rep=r, kappa=k, L=concentration_L(P_rw[r, i]))
                               for r in range(reps) for i, k in enumerate(kappas)])
-    return dict(measures=measures, curves=curves, rewired_L=rewired_L)
+    rewired_curves = np.stack([[_cum_at(np.sort(P_rw[r, i])[::-1], LORENZ_X_LOG) for i in range(len(kappas))]
+                               for r in range(reps)]).astype(np.float32)
+    stars, union, core, _ = _node_sets(A, n_hubs, f_max)
+    rewired_sets = dict(stars=np.stack([P_rw[:, :, s].sum(axis=2) for s in stars], axis=2),
+                        union=P_rw[:, :, union[1]].sum(axis=2), core=P_rw[:, :, core].sum(axis=2))
+    return dict(measures=measures, curves=curves, rewired_L=rewired_L, rewired_curves=rewired_curves,
+                rewired_sets=rewired_sets)

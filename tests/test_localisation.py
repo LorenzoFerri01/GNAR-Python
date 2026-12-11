@@ -145,7 +145,7 @@ def test_reference_graphs_measures_small():
 
 
 # ------------------------------------------------------------------------------------------------- Lorenz measures
-from gnar.localisation import (LORENZ_X_LIN, classify_localisation, concentration_L, half_weight_fraction,
+from gnar.localisation import (LORENZ_X_LIN, LORENZ_X_LOG, classify_localisation, concentration_L, half_weight_fraction,
                                lorenz_curve, lorenz_index, lorenz_measures, mean_field_weights, real_graph_lorenz,
                                scan_lorenz, summarise_lorenz)
 
@@ -253,3 +253,19 @@ def test_rewire_return_index_and_real_graph_lorenz():
     flat = m[m["kappa"] == 1.0]
     np.testing.assert_allclose(flat["dL"], 0.0, atol=1e-9)
     assert out["curves"]["rewired"]["y_rel"].shape == (2, len(LORENZ_X_LIN))
+
+
+def test_real_graph_lorenz_rewired_spread():
+    A = erased_configuration_adjacency(400, 2.5, k_min=3, seed=8)
+    out = real_graph_lorenz(A, [0.0, 0.5, 1.0], reps=3, swaps_per_edge=2, n_hubs=5, n_jobs=1)
+    rc, rs = out["rewired_curves"], out["rewired_sets"]
+    assert rc.shape == (3, 3, len(LORENZ_X_LOG))
+    np.testing.assert_allclose(rc[:, :, -1], 1.0, atol=1e-5)                    # every curve ends at 1
+    assert rs["stars"].shape == (3, 3, 5) and rs["core"].shape == (3, 3) and rs["union"].shape == (3, 3)
+    m = out["measures"]
+    ref = m[m["reference"] == "rewired"].reset_index(drop=True)
+    w_ref_core = ref["w_core"] - ref["dw_core"]                                   # the mean rewired weight on the core
+    np.testing.assert_allclose(rs["core"].mean(axis=0), w_ref_core, atol=1e-9)
+    np.testing.assert_allclose(rs["stars"][:, :, 0].mean(axis=0), ref["w_hub"] - ref["dw_hub"], atol=1e-9)
+    for r in range(3):                                                            # L of each curve's vector matches
+        np.testing.assert_allclose(out["rewired_L"].query("rep == @r")["L"].to_numpy()[2], 0.0, atol=1e-9)

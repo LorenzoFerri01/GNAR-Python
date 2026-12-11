@@ -634,3 +634,137 @@ def load_bluesky(data_dir: str | os.PathLike | None = None, download: bool = Tru
     follows = sp.csr_array(sp.load_npz(derived / "follows.npz"))
     dates = pd.DatetimeIndex(pd.read_csv(derived / "dates.csv")["date"], name="date")
     return Bluesky(counts=counts, dates=dates, follows=follows, source=_bluesky_source(), build=build)
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# Gowalla: friendship network and check-ins (SNAP)
+# ----------------------------------------------------------------------------------------------------------------------
+
+GOWALLA_URL_TEMPLATE = "https://snap.stanford.edu/data/{name}"
+GOWALLA_FILES = ("loc-gowalla_edges.txt.gz", "loc-gowalla_totalCheckins.txt.gz")
+# SHA-256 of the files as downloaded on 2026-12-10 (SNAP has served them unchanged since 2011-08-11).
+GOWALLA_SHA256 = {
+    "loc-gowalla_edges.txt.gz": "ac54352b60aca48eb1c63e94e7002808a29fa232b090539a0088b4907c847421",
+    "loc-gowalla_totalCheckins.txt.gz": "c1c3e19effba649b6c89aeab3c1f9459fad88cfdc2b460fc70fd54e295d83ea0",
+}
+_GOWALLA_DERIVED_VERSION = 1                 # bump when the derived file changes, to force a rebuild
+
+
+def _gowalla_source() -> dict:
+    return {
+        "dataset": "Gowalla location-based social network (SNAP): friendship network and check-ins, Feb 2009 - Oct 2010",
+        "page": "https://snap.stanford.edu/data/loc-Gowalla.html",
+        "reference": "Cho, E., Myers, S. A. & Leskovec, J. (2011). Friendship and mobility: user movement in "
+                     "location-based social networks. KDD 2011, 1082-1090. https://doi.org/10.1145/2020408.2020579",
+        "access": "public; SNAP asks users to cite the reference above.",
+        "notes": "Friendships were collected through the service's public API; each one is listed in both directions.",
+        "files": {n: {"url": GOWALLA_URL_TEMPLATE.format(name=n), "sha256": GOWALLA_SHA256[n]} for n in GOWALLA_FILES},
+    }
+
+
+@dataclass
+class Gowalla:
+    """
+    The Gowalla dataset (SNAP), unprocessed: the undirected friendship network and the time of every check-in.
+
+    Attributes:
+        edges (np.ndarray): Undirected friendships, shape (E, 2), one row per pair with the smaller user id first.
+        checkin_user (np.ndarray): User id of each check-in (int64).
+        checkin_time (np.ndarray): UTC time of each check-in (datetime64[s]), in the order of the raw file.
+        n_users (int): Number of user ids (0, ..., n_users - 1); every user has at least one friend.
+        source (dict): Provenance (URLs, checksums, reference).
+    """
+    edges: np.ndarray
+    checkin_user: np.ndarray
+    checkin_time: np.ndarray
+    n_users: int
+    source: dict = field(repr=False)
+
+    def adjacency(self, users=None, largest_component: bool = True) -> tuple[sp.csr_array, np.ndarray]:
+        """
+        Binary undirected friendship network, optionally induced on a subset of users. Isolated users are removed.
+
+        Parameters:
+            users: User ids to keep (in any order; returned in increasing order). None for all users.
+            largest_component (bool): Keep only the largest connected component.
+
+        Returns:
+            (A, ids): the CSR adjacency matrix and the user ids of its rows.
+        """
+        n = self.n_users
+        A = sp.csr_array((np.ones(len(self.edges)), (self.edges[:, 0], self.edges[:, 1])), shape=(n, n))
+        A = (A + A.T).tocsr()
+        ids = np.arange(n) if users is None else np.unique(np.asarray(users, dtype=np.int64))
+        A = A[ids][:, ids].tocsr()
+        if largest_component:
+            _, labels = connected_components(A, directed=False)
+            keep = labels == np.bincount(labels).argmax()
+        else:
+            keep = np.asarray(A.sum(axis=1)).ravel() > 0
+        return A[keep][:, keep].tocsr(), ids[keep]
+
+    def weekly_counts(self, start, weeks: int) -> tuple[sp.csr_array, pd.DatetimeIndex]:
+        """
+        Number of check-ins per user and week, for `weeks` consecutive weeks from `start` (a Monday, 00:00 UTC).
+
+        Returns:
+            (C, week_starts): a sparse (weeks x n_users) CSR matrix of counts, and the first day of each week.
+        """
+        start = pd.Timestamp(start)
+        if start != start.normalize() or start.day_of_week != 0:
+            raise ValueError("start must be a Monday at 00:00 (weeks run Monday to Sunday, UTC).")
+        t0 = np.datetime64(start.to_datetime64(), "s")
+        days = (self.checkin_time - t0).astype("timedelta64[D]").astype(np.int64)
+        m = (days >= 0) & (days < 7 * weeks)
+        C = sp.csr_array((np.ones(m.sum()), (days[m] // 7, self.checkin_user[m])), shape=(weeks, self.n_users))
+        C.sum_duplicates()
+        return C, pd.date_range(start, periods=weeks, freq="7D", name="week")
+
+
+def load_gowalla(data_dir: str | os.PathLike | None = None, download: bool = True) -> Gowalla:
+    """
+    Load the Gowalla dataset (Cho, Myers & Leskovec, KDD 2011; https://snap.stanford.edu/data/loc-Gowalla.html):
+    196,591 users, their 950,327 friendships and 6,442,890 check-ins from February 2009 to October 2010.
+
+    The raw files (6 MB of edges, 105 MB of check-ins) are cached unmodified in data_dir/gowalla/ with a SOURCE.json
+    provenance file and verified against their pinned SHA-256 checksums on every load. The check-in users and times are
+    parsed once (about 20 s) into data_dir/gowalla/derived/checkins.npz and reused afterwards; the file is rebuilt if it
+    was made from a different raw file or by an older version of this code.
+
+    Parameters:
+        data_dir: Cache directory. Defaults to $GNAR_DATA_DIR or ~/.cache/gnar.
+        download (bool): Download missing raw files. Defaults to True.
+    """
+    folder = Path(data_dir if data_dir is not None else default_data_dir()) / "gowalla"
+    for name in GOWALLA_FILES:
+        path = folder / name
+        if not path.exists():
+            if not download:
+                raise FileNotFoundError(f"{path} not found and download=False.")
+            _download(GOWALLA_URL_TEMPLATE.format(name=name), path, GOWALLA_SHA256[name])
+        elif _sha256(path) != GOWALLA_SHA256[name]:
+            raise ValueError(f"{path} does not match the expected checksum: the cached raw file was modified or corrupted.")
+    provenance = folder / "SOURCE.json"
+    if not provenance.exists():
+        provenance.write_text(json.dumps(_gowalla_source(), indent=2))
+
+    e = pd.read_csv(folder / GOWALLA_FILES[0], sep="\t", header=None, names=["a", "b"], dtype=np.int64).to_numpy()
+    e = e[e[:, 0] != e[:, 1]]
+    pairs = np.unique(np.sort(e, axis=1), axis=0)
+    n_users = int(e.max()) + 1
+
+    derived = folder / "derived" / "checkins.npz"
+    tag = f"{_GOWALLA_DERIVED_VERSION}:{GOWALLA_SHA256[GOWALLA_FILES[1]]}"
+    if derived.exists() and str(np.load(derived)["tag"]) == tag:
+        z = np.load(derived)
+        user, time_ = z["user"], z["time"].astype("datetime64[s]")
+    else:
+        c = pd.read_csv(folder / GOWALLA_FILES[1], sep="\t", header=None, usecols=[0, 1], names=["user", "time"],
+                        dtype={"user": np.int64, "time": str})
+        user = c["user"].to_numpy()
+        time_ = pd.to_datetime(c["time"], format="%Y-%m-%dT%H:%M:%SZ").to_numpy().astype("datetime64[s]")
+        derived.parent.mkdir(parents=True, exist_ok=True)
+        np.savez(derived, user=user, time=time_.astype(np.int64), tag=tag)
+    if user.max() >= n_users:
+        raise ValueError("Check-ins refer to users that are not in the friendship network.")
+    return Gowalla(edges=pairs, checkin_user=user, checkin_time=time_, n_users=n_users, source=_gowalla_source())

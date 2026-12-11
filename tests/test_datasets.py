@@ -318,3 +318,83 @@ class TestBluesky:
     def test_missing_without_download(self, tmp_path):
         with pytest.raises(FileNotFoundError):
             ds.load_bluesky(tmp_path, download=False, progress=False)
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# Gowalla
+# ----------------------------------------------------------------------------------------------------------------------
+
+def _gz(text: str) -> bytes:
+    return gzip.compress(text.encode())
+
+
+@pytest.fixture
+def fake_gowalla(monkeypatch, tmp_path):
+    # users 0-1-2 triangle, 2-3 link, 4-5 link (a second component); every friendship listed both ways, plus a self-loop
+    pairs = [(0, 1), (0, 2), (1, 2), (2, 3), (4, 5)]
+    edges = "".join(f"{a}\t{b}\n{b}\t{a}\n" for a, b in pairs) + "3\t3\n"
+    checkins = ("0\t2010-01-04T00:00:00Z\t1.0\t2.0\t10\n"         # Monday of week 0
+                "0\t2010-01-10T23:59:59Z\t1.0\t2.0\t10\n"         # Sunday of week 0
+                "1\t2010-01-11T00:00:00Z\t1.0\t2.0\t11\n"         # week 1
+                "3\t2010-01-20T12:00:00Z\t1.0\t2.0\t12\n"         # week 2
+                "5\t2010-01-03T23:59:59Z\t1.0\t2.0\t13\n")        # before the window
+    files = dict(zip(ds.GOWALLA_FILES, (_gz(edges), _gz(checkins))))
+    monkeypatch.setattr(ds, "GOWALLA_SHA256", {n: hashlib.sha256(b).hexdigest() for n, b in files.items()})
+    (tmp_path / "gowalla").mkdir()
+    for n, b in files.items():
+        (tmp_path / "gowalla" / n).write_bytes(b)
+    return tmp_path
+
+
+class TestGowalla:
+
+    def test_parse(self, fake_gowalla):
+        g = ds.load_gowalla(fake_gowalla, download=False)
+        assert g.n_users == 6
+        np.testing.assert_array_equal(g.edges, [[0, 1], [0, 2], [1, 2], [2, 3], [4, 5]])
+        assert len(g.checkin_user) == 5 and g.checkin_time.dtype == np.dtype("datetime64[s]")
+        assert (fake_gowalla / "gowalla" / "SOURCE.json").exists()
+        assert (fake_gowalla / "gowalla" / "derived" / "checkins.npz").exists()
+        g2 = ds.load_gowalla(fake_gowalla, download=False)                   # from the derived file
+        np.testing.assert_array_equal(g2.checkin_time, g.checkin_time)
+
+    def test_adjacency(self, fake_gowalla):
+        g = ds.load_gowalla(fake_gowalla, download=False)
+        A, ids = g.adjacency()
+        assert list(ids) == [0, 1, 2, 3]
+        dense = A.toarray()
+        np.testing.assert_array_equal(dense, dense.T)
+        np.testing.assert_array_equal(dense.sum(axis=1), [2, 2, 3, 1])
+        A_all, ids_all = g.adjacency(largest_component=False)
+        assert list(ids_all) == [0, 1, 2, 3, 4, 5]
+        A_sub, ids_sub = g.adjacency(users=[3, 1, 0], largest_component=False)   # 3 is isolated among these
+        assert list(ids_sub) == [0, 1] and A_sub.nnz == 2
+
+    def test_weekly_counts(self, fake_gowalla):
+        g = ds.load_gowalla(fake_gowalla, download=False)
+        C, weeks = g.weekly_counts("2010-01-04", 3)
+        assert C.shape == (3, 6)
+        np.testing.assert_array_equal(C.toarray()[:, [0, 1, 3, 5]], [[2, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0]])
+        assert list(weeks) == list(pd.to_datetime(["2010-01-04", "2010-01-11", "2010-01-18"]))
+        with pytest.raises(ValueError, match="Monday"):
+            g.weekly_counts("2010-01-05", 3)
+
+    def test_checksum_mismatch_raises(self, fake_gowalla):
+        p = fake_gowalla / "gowalla" / ds.GOWALLA_FILES[0]
+        p.write_bytes(p.read_bytes() + b" ")
+        with pytest.raises(ValueError, match="checksum"):
+            ds.load_gowalla(fake_gowalla, download=False)
+
+    def test_missing_without_download(self, tmp_path):
+        with pytest.raises(FileNotFoundError):
+            ds.load_gowalla(tmp_path, download=False)
+
+
+@pytest.mark.skipif(not all((REPO_RAW / "gowalla" / n).exists() for n in ds.GOWALLA_FILES),
+                    reason="raw Gowalla files not cached")
+def test_real_gowalla():
+    g = ds.load_gowalla(REPO_RAW, download=False)
+    assert g.n_users == 196_591 and len(g.edges) == 950_327
+    A, ids = g.adjacency()
+    assert A.shape == (196_591, 196_591) and A.nnz == 2 * 950_327
+    assert int(A.sum(axis=1).max()) == 14_730
