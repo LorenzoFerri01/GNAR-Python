@@ -45,7 +45,7 @@ __all__ = ["largest_component", "adjacency_from_edges", "erased_configuration_ad
            "leading_end", "scan_powerlaw", "summarise_scan", "reference_graphs_measures", "mean_field_weights",
            "lorenz_curve", "lorenz_index", "concentration_L", "half_weight_fraction", "lorenz_measures",
            "classify_localisation", "scan_lorenz", "summarise_lorenz", "real_graph_lorenz", "LORENZ_X_LIN",
-           "LORENZ_X_LOG", "LOCALISATION_CLASSES"]
+           "LORENZ_X_LOG", "LOCALISATION_CLASSES", "typical_max_degree", "hub_bulk_prediction"]
 
 DENSE_MAX_N = 2000          # below this size, eigenproblems are solved densely (exact, both ends at once)
 _THREAD_VARS = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS")
@@ -690,3 +690,82 @@ def real_graph_lorenz(A, kappas, reps: int = 20, swaps_per_edge: float = 10, n_h
                         union=P_rw[:, :, union[1]].sum(axis=2), core=P_rw[:, :, core].sum(axis=2))
     return dict(measures=measures, curves=curves, rewired_L=rewired_L, rewired_curves=rewired_curves,
                 rewired_sets=rewired_sets)
+
+
+# ------------------------------------------------------------------- analytic hub / bulk prediction (no graphs needed)
+_EXACT_TERMS = 200          # power sums: exact over the first terms, midpoint integral beyond
+
+
+def _power_sum(s, a: float, b: float) -> np.ndarray:
+    """
+    sum_{k=a}^{b} k^{-s} over the integers a <= k <= b (a, b >= 1, may be huge, up to ~1e300), for an array of exponents
+    s: exact over the first _EXACT_TERMS integers, then the midpoint integral of x^{-s} from m - 1/2 to b + 1/2 with the
+    first Euler-Maclaurin correction (m the first integer of that part; relative error below 1e-11 for |s| <= 4).
+    """
+    s = np.atleast_1d(np.asarray(s, float))
+    lo, hi = int(np.ceil(a)), float(np.floor(b))
+    out = np.zeros_like(s)
+    if hi < lo:
+        return out
+    top = int(min(hi, lo + _EXACT_TERMS - 1))
+    k = np.arange(lo, top + 1, dtype=float)
+    out += (k[None, :] ** -s[:, None]).sum(axis=1)
+    if hi > top:
+        x0, x1, e = top + 0.5, hi + 0.5, 1.0 - s
+        near = np.abs(e) < 1e-9
+        safe = np.where(near, 1.0, e)
+        out += np.where(near, np.log(x1 / x0), (x1 ** safe - x0 ** safe) / safe)
+        out += s * (x1 ** (-s - 1.0) - x0 ** (-s - 1.0)) / 24.0         # Euler-Maclaurin: -(f'(x1) - f'(x0)) / 24
+    return out
+
+
+def typical_max_degree(gamma: float, n: float, k_min: int = 3, cutoff: str = "sqrt") -> float:
+    """
+    The typical largest of n degrees drawn from P(k) ~ k^-gamma on {k_min, ..., cap}, cap = sqrt(n) ('sqrt') or n - 1
+    ('none'): the largest k with n P(K >= k) >= 1 (cap if n P(K = cap) >= 1). n may be far beyond any graph (1e80).
+    """
+    if cutoff not in ("none", "sqrt"):
+        raise ValueError("cutoff must be 'none' or 'sqrt'.")
+    cap = float(np.floor(np.sqrt(n))) if cutoff == "sqrt" else float(n) - 1.0
+    z = _power_sum(gamma, k_min, cap)[0]
+    tail = lambda k: n * _power_sum(gamma, k, cap)[0] / z                # n P(K >= k)
+    if tail(cap) >= 1.0:
+        return cap
+    lo, hi = float(k_min), cap                                          # tail(lo) = n >= 1 > tail(hi)
+    for _ in range(2000):                                               # bisection in log k, then in k
+        mid = np.floor(np.sqrt(lo * hi) if hi > 2.0 * lo else (lo + hi) / 2.0)
+        if not lo < mid < hi:                                           # adjacent integers (or floats, beyond 2^53)
+            break
+        lo, hi = (mid, hi) if tail(mid) >= 1.0 else (lo, mid)
+    return lo
+
+
+def hub_bulk_prediction(gammas, kappas, sizes, cutoff: str = "sqrt", k_min: int = 3) -> pd.DataFrame:
+    """
+    Analytic (mean-field) estimates of the two candidates for the top eigenvalue of S_kappa = D^{-kappa/2} A D^{-kappa/2}
+    on an uncorrelated graph with power-law degrees P(k) ~ k^-gamma, k_min <= k <= k_max, without generating any graph:
+      star: the largest hub's star, sqrt(sum_j (k_max k_j)^-kappa) with the k_j drawn as neighbours (probability ~ k),
+            = sqrt(k_max^(1 - kappa) <k^(1 - kappa)> / <k>);
+      bulk: the collective (rank-one) mode, <k^(2 - kappa)> / <k>.
+    k_max is typical_max_degree (the sample's largest degree, so the moments are those of one graph, not of the ensemble
+    up to n - 1), and the moments are over {k_min, ..., k_max}. The hub wins when log_ratio = ln(star / bulk) > 0.
+
+    Comparing the growth with k_max (star ~ k_max^((1 - kappa)/2); bulk bounded for gamma > 3 - kappa, else
+    ~ k_max^(3 - kappa - gamma)) gives the large-n boundary gamma = (5 - kappa)/2 for kappa < 1, approached slowly
+    (log n); near kappa = 1 the star's advantage vanishes and the crossing kappa tends to 1 only like 1 / log n. Mean
+    field ignores the degree correlations of real or erased graphs; at finite size it overestimates the bulk when hubs
+    exceed the structural cutoff (no cutoff, gamma < 3).
+
+    Returns one row per (n, gamma, kappa): n, gamma, kappa, k_max, star, bulk, log_ratio. sizes may be floats (1e80).
+    """
+    kappas = np.asarray(kappas, float)
+    rows = []
+    for n in sizes:
+        for g in np.asarray(gammas, float):
+            km = typical_max_degree(g, n, k_min, cutoff)
+            m1 = _power_sum(g - 1.0, k_min, km)[0]
+            star = np.sqrt(km ** (1.0 - kappas) * _power_sum(g - 1.0 + kappas, k_min, km) / m1)
+            bulk = _power_sum(g - 2.0 + kappas, k_min, km) / m1
+            rows.append(pd.DataFrame({"n": float(n), "gamma": g, "kappa": kappas, "k_max": km, "star": star,
+                                      "bulk": bulk, "log_ratio": np.log(star / bulk)}))
+    return pd.concat(rows, ignore_index=True)

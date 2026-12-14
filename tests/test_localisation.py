@@ -269,3 +269,48 @@ def test_real_graph_lorenz_rewired_spread():
     np.testing.assert_allclose(rs["stars"][:, :, 0].mean(axis=0), ref["w_hub"] - ref["dw_hub"], atol=1e-9)
     for r in range(3):                                                            # L of each curve's vector matches
         np.testing.assert_allclose(out["rewired_L"].query("rep == @r")["L"].to_numpy()[2], 0.0, atol=1e-9)
+
+
+# ---------------------------------------------------------------------------------- analytic hub / bulk prediction
+
+def test_power_sum_matches_direct_sum():
+    for s in (-1.0, -0.5, 0.0, 0.5, 1.0, 1.7, 2.5, 3.9):
+        for a, b in ((3, 50), (3, 5000), (7, 123_456)):
+            k = np.arange(a, b + 1, dtype=float)
+            assert loc._power_sum(s, a, b)[0] == pytest.approx((k ** -s).sum(), rel=1e-10)
+    assert loc._power_sum(2.0, 5, 4)[0] == 0.0
+
+
+@pytest.mark.parametrize("cutoff", ["sqrt", "none"])
+def test_typical_max_degree_matches_direct_count(cutoff):
+    for gamma in (2.2, 3.0, 4.0):
+        for n in (1_000, 10_000, 1_000_000):
+            cap = int(np.sqrt(n)) if cutoff == "sqrt" else n - 1
+            k = np.arange(3, cap + 1)
+            p = k ** -gamma / (k ** -gamma).sum()
+            tail = np.cumsum(p[::-1])[::-1]                          # P(K >= k)
+            assert loc.typical_max_degree(gamma, n, 3, cutoff) == k[n * tail >= 1].max()
+    assert 1e79 < loc.typical_max_degree(2.0, 1e80, 3, "none") < 1e80   # no overflow far beyond any graph
+
+
+def test_hub_bulk_prediction_matches_explicit_moments_and_limits():
+    d = loc.hub_bulk_prediction([2.4, 3.5], [0.0, 0.5, 1.0], [10_000], cutoff="sqrt")
+    for _, r in d.iterrows():                                         # the formulas, from explicit sums
+        k = np.arange(3, int(r.k_max) + 1, dtype=float)
+        p = k ** -r.gamma
+        m = lambda e: (p * k ** e).sum() / (p * k).sum()
+        assert r.star == pytest.approx(np.sqrt(r.k_max ** (1 - r.kappa) * m(1 - r.kappa)), rel=1e-9)
+        assert r.bulk == pytest.approx(m(2 - r.kappa), rel=1e-9)
+    assert np.allclose(d.loc[d.kappa == 1.0, "bulk"], 1.0)              # kappa = 1: rho = 1, the bulk wins
+    assert (d.loc[d.kappa == 1.0, "log_ratio"] < 0).all()
+    # far beyond any graph the hub side is gamma > (5 - kappa) / 2, up to kappa close to 1
+    kap = np.round(np.arange(0.0, 1.0001, 0.01), 2)
+    for cutoff in ("sqrt", "none"):
+        big = loc.hub_bulk_prediction([2.2, 2.4, 3.0], kap, [1e80], cutoff=cutoff)
+        for g, edge in ((2.2, 0.6), (2.4, 0.2), (3.0, 0.0)):
+            hub = big.loc[np.isclose(big.gamma, g) & (big.log_ratio > 0), "kappa"]
+            assert abs(hub.min() - edge) <= 0.05 and hub.max() >= 0.95
+        small = loc.hub_bulk_prediction([2.4], kap, [1e6], cutoff=cutoff)
+        assert (small.log_ratio < 0).all()                            # at 1e6 the bulk still wins at gamma = 2.4
+    with pytest.raises(ValueError):
+        loc.typical_max_degree(3.0, 1000, cutoff="other")
