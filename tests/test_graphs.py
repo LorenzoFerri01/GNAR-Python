@@ -10,7 +10,7 @@ class TestDegreeSequence:
 
     def test_bounds_and_parity(self):
         for seed in range(20):
-            deg = powerlaw_degree_sequence(501, gamma=2.5, k_min=2, k_max=22, rng=seed)
+            deg = powerlaw_degree_sequence(501, gamma=2.5, d_min=2, d_max=22, rng=seed)
             assert deg.shape == (501,)
             assert deg.min() >= 2 and deg.max() <= 22
             assert deg.sum() % 2 == 0
@@ -20,8 +20,8 @@ class TestDegreeSequence:
         assert deg.max() <= 20
 
     def test_distribution(self):
-        # Empirical frequencies match k^{-gamma} normalised on the support
-        deg = powerlaw_degree_sequence(200_000, gamma=2.5, k_min=2, k_max=10, rng=1)
+        # Empirical frequencies match d^{-gamma} normalised on the support
+        deg = powerlaw_degree_sequence(200_000, gamma=2.5, d_min=2, d_max=10, rng=1)
         support = np.arange(2, 11)
         expected = support ** -2.5 / np.sum(support ** -2.5)
         observed = np.array([np.mean(deg == k) for k in support])
@@ -30,8 +30,8 @@ class TestDegreeSequence:
     def test_reproducible(self):
         np.testing.assert_array_equal(powerlaw_degree_sequence(100, 2.5, rng=3), powerlaw_degree_sequence(100, 2.5, rng=3))
 
-    @pytest.mark.parametrize("kwargs", [dict(n=1, gamma=2.5), dict(n=50, gamma=0), dict(n=50, gamma=2.5, k_min=0),
-                                        dict(n=50, gamma=2.5, k_min=5, k_max=4), dict(n=50, gamma=2.5, k_max=50)])
+    @pytest.mark.parametrize("kwargs", [dict(n=1, gamma=2.5), dict(n=50, gamma=0), dict(n=50, gamma=2.5, d_min=0),
+                                        dict(n=50, gamma=2.5, d_min=5, d_max=4), dict(n=50, gamma=2.5, d_max=50)])
     def test_invalid(self, kwargs):
         with pytest.raises(ValueError):
             powerlaw_degree_sequence(**kwargs)
@@ -56,12 +56,12 @@ class TestConfigurationGraph:
         assert info["nodes_removed"] < 0.05 * 1000
 
     def test_degree_cap(self):
-        G = powerlaw_configuration_graph(400, k_max=20, seed=1)
+        G = powerlaw_configuration_graph(400, d_max=20, seed=1)
         assert max(dict(G.degree).values()) <= 20
 
     def test_uncapped_has_larger_hubs(self):
         capped = powerlaw_configuration_graph(1000, gamma=2.2, seed=2)
-        uncapped = powerlaw_configuration_graph(1000, gamma=2.2, k_max=999, seed=2)
+        uncapped = powerlaw_configuration_graph(1000, gamma=2.2, d_max=999, seed=2)
         assert max(dict(uncapped.degree).values()) > max(dict(capped.degree).values())
 
     def test_reproducible(self):

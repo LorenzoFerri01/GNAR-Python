@@ -55,7 +55,7 @@ class TestWeightsAndSpectrum:
         assert kappa_spectral_radius(A, 1.0) == pytest.approx(1.0)
 
     def test_regular_graph_rho(self):
-        # For a k-regular graph, D^{-kappa} A = k^{-kappa} A and rho(A) = k
+        # For a d-regular graph, D^{-kappa} A = d^{-kappa} A and rho(A) = d
         for kappa in KAPPAS:
             assert kappa_spectral_radius(A_CYCLE, kappa) == pytest.approx(2 ** (1 - kappa))
 

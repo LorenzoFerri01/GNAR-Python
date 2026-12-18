@@ -45,7 +45,8 @@ __all__ = ["largest_component", "adjacency_from_edges", "erased_configuration_ad
            "leading_end", "scan_powerlaw", "summarise_scan", "reference_graphs_measures", "mean_field_weights",
            "lorenz_curve", "lorenz_index", "concentration_L", "half_weight_fraction", "lorenz_measures",
            "classify_localisation", "scan_lorenz", "summarise_lorenz", "real_graph_lorenz", "LORENZ_X_LIN",
-           "LORENZ_X_LOG", "LOCALISATION_CLASSES", "typical_max_degree", "hub_bulk_prediction"]
+           "LORENZ_X_LOG", "LOCALISATION_CLASSES", "typical_max_degree", "hub_bulk_prediction", "hub_bulk_two_mode",
+           "two_mode_from_degrees"]
 
 DENSE_MAX_N = 2000          # below this size, eigenproblems are solved densely (exact, both ends at once)
 _THREAD_VARS = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS")
@@ -79,20 +80,20 @@ def adjacency_from_edges(i, j, n: int) -> sp.csr_array:
     return A
 
 
-def erased_configuration_adjacency(n: int, gamma: float, k_min: int = 3, k_max: int | None = None,
+def erased_configuration_adjacency(n: int, gamma: float, d_min: int = 3, d_max: int | None = None,
                                    seed=None) -> sp.csr_array:
     """
     Erased configuration model with power-law degrees, as gnar.utils.graphs.powerlaw_configuration_graph but without
-    networkx (fast up to millions of nodes): degrees from P(k) ~ k^-gamma on {k_min, ..., k_max}, stubs paired uniformly
+    networkx (fast up to millions of nodes): degrees from P(d) ~ d^-gamma on {d_min, ..., d_max}, stubs paired uniformly
     at random, self-loops and multi-edges erased, largest connected component kept (so the result can have slightly
-    fewer than n nodes and a few degrees below k_min).
+    fewer than n nodes and a few degrees below d_min).
 
     Params:
-        k_max: maximum degree. None means n - 1 (no cutoff); int(sqrt(n)) is the structural cutoff.
+        d_max: maximum degree. None means n - 1 (no cutoff); int(sqrt(n)) is the structural cutoff.
         seed: anything accepted by np.random.default_rng.
     """
     rng = np.random.default_rng(seed)
-    deg = powerlaw_degree_sequence(n, gamma, k_min=k_min, k_max=n - 1 if k_max is None else k_max, rng=rng)
+    deg = powerlaw_degree_sequence(n, gamma, d_min=d_min, d_max=n - 1 if d_max is None else d_max, rng=rng)
     stubs = np.repeat(np.arange(n), deg)
     rng.shuffle(stubs)
     return largest_component(adjacency_from_edges(stubs[0::2], stubs[1::2], n))[0]
@@ -232,7 +233,7 @@ def localisation_measures(A, kappas, ends=("top", "bottom")) -> pd.DataFrame:
     """
     For every kappa and end of the spectrum, how localised the extreme right eigenvector v of D^{-kappa} A is and where.
 
-    Graph-level columns (the same for every kappa): N, mean_deg, max_deg, k2k (= <d^2>/<d>), core_k (k of the max
+    Graph-level columns (the same for every kappa): N, mean_deg, max_deg, d2d (= <d^2>/<d>), core_k (k of the max
     K-core), f_star (fraction of nodes in the largest hub + its neighbours), f_core (fraction in the max K-core).
     Per (kappa, end): eigenvalue s, rho (top eigenvalue), ratio = s / rho, ipr = sum v_i^4 (with sum v_i^2 = 1), eff_frac
     = (1 / ipr) / N, w_star / w_core = weight of v^2 on the star / the max K-core, and r_star / r_core = |extreme
@@ -246,7 +247,7 @@ def localisation_measures(A, kappas, ends=("top", "bottom")) -> pd.DataFrame:
     hub = int(np.argmax(deg))
     star = np.r_[hub, A[[hub]].indices]
     core, core_k = max_kcore(A)
-    base = dict(N=N, mean_deg=deg.mean(), max_deg=deg.max(), k2k=np.mean(deg ** 2) / deg.mean(), core_k=core_k,
+    base = dict(N=N, mean_deg=deg.mean(), max_deg=deg.max(), d2d=np.mean(deg ** 2) / deg.mean(), core_k=core_k,
                 f_star=len(star) / N, f_core=len(core) / N)
     rows = []
     for kappa in kappas:
@@ -279,10 +280,10 @@ def leading_end(alpha, b, s_min_ratio):
 
 # -------------------------------------------------------------------------------------------------------------- scans
 def _scan_task(task) -> pd.DataFrame:
-    n, gamma, rep, k_min, cutoff, kappas, ends, seed = task
-    ss = np.random.SeedSequence([seed, int(round(gamma * 1000)), n, rep, k_min])
-    k_max = None if cutoff == "none" else int(np.sqrt(n))
-    A = erased_configuration_adjacency(n, gamma, k_min=k_min, k_max=k_max, seed=np.random.default_rng(ss))
+    n, gamma, rep, d_min, cutoff, kappas, ends, seed = task
+    ss = np.random.SeedSequence([seed, int(round(gamma * 1000)), n, rep, d_min])
+    d_max = None if cutoff == "none" else int(np.sqrt(n))
+    A = erased_configuration_adjacency(n, gamma, d_min=d_min, d_max=d_max, seed=np.random.default_rng(ss))
     df = localisation_measures(A, kappas, ends)
     df.insert(0, "rep", rep)
     df.insert(0, "gamma", gamma)
@@ -320,11 +321,11 @@ def _run_parallel(func, tasks, n_jobs, progress, label=""):
     return out
 
 
-def scan_powerlaw(gammas, kappas, sizes, reps: int, k_min: int = 3, cutoff: str = "none", ends=("top", "bottom"),
+def scan_powerlaw(gammas, kappas, sizes, reps: int, d_min: int = 3, cutoff: str = "none", ends=("top", "bottom"),
                   n_jobs: int | None = None, seed: int = 0, progress: bool = True) -> pd.DataFrame:
     """
     Finite-size scan: for every gamma, size n and replicate, one erased configuration graph (localisation_measures on it
-    for all kappas, so the graphs are shared across kappa). cutoff: 'none' (k_max = n - 1) or 'sqrt' (k_max = sqrt(n)).
+    for all kappas, so the graphs are shared across kappa). cutoff: 'none' (d_max = n - 1) or 'sqrt' (d_max = sqrt(n)).
     Runs in n_jobs processes (default: all CPUs but two); largest graphs first. Returns one row per (n, gamma, rep, kappa,
     end); n is the requested size and N the size of the largest component actually analysed.
     """
@@ -332,7 +333,7 @@ def scan_powerlaw(gammas, kappas, sizes, reps: int, k_min: int = 3, cutoff: str 
         raise ValueError("cutoff must be 'none' or 'sqrt'.")
     n_jobs = n_jobs or max(1, (os.cpu_count() or 2) - 2)
     kappas = [float(k) for k in kappas]
-    tasks = [(int(n), float(g), r, k_min, cutoff, kappas, tuple(ends), seed)
+    tasks = [(int(n), float(g), r, d_min, cutoff, kappas, tuple(ends), seed)
              for n in sorted(sizes, reverse=True) for g in gammas for r in range(reps)]
     out = _run_parallel(_scan_task, tasks, n_jobs, progress, label=f"[cutoff {cutoff}] ")
     return pd.concat(out, ignore_index=True).sort_values(["end", "gamma", "n", "rep", "kappa"]).reset_index(drop=True)
@@ -373,8 +374,8 @@ def _reference_task(task) -> pd.DataFrame:
         A, swaps = payload
         A = rewire_degree_preserving(A, swaps_per_edge=swaps, seed=rng)
     else:
-        n, gamma, k_min = payload
-        A = erased_configuration_adjacency(n, gamma, k_min=k_min, k_max=None, seed=rng)
+        n, gamma, d_min = payload
+        A = erased_configuration_adjacency(n, gamma, d_min=d_min, d_max=None, seed=rng)
     df = localisation_measures(A, kappas, ends)
     df.insert(0, "rep", rep)
     df.insert(0, "model", model)
@@ -577,10 +578,10 @@ def classify_localisation(df: pd.DataFrame, dL_cut: float = 0.1, dw_cut: float =
 
 
 def _lorenz_scan_task(task):
-    n, gamma, rep, k_min, cutoff, kappas, n_hubs, f_max, seed = task
-    ss = np.random.SeedSequence([seed, int(round(gamma * 1000)), n, rep, k_min, 0 if cutoff == "none" else 1])
-    k_max = None if cutoff == "none" else int(np.sqrt(n))
-    A = erased_configuration_adjacency(n, gamma, k_min=k_min, k_max=k_max, seed=np.random.default_rng(ss))
+    n, gamma, rep, d_min, cutoff, kappas, n_hubs, f_max, seed = task
+    ss = np.random.SeedSequence([seed, int(round(gamma * 1000)), n, rep, d_min, 0 if cutoff == "none" else 1])
+    d_max = None if cutoff == "none" else int(np.sqrt(n))
+    A = erased_configuration_adjacency(n, gamma, d_min=d_min, d_max=d_max, seed=np.random.default_rng(ss))
     df, cur = lorenz_measures(A, kappas, n_hubs=n_hubs, f_max=f_max, curves=True)
     df.insert(0, "rep", rep)
     df.insert(0, "gamma", gamma)
@@ -589,11 +590,11 @@ def _lorenz_scan_task(task):
     return df, cur
 
 
-def scan_lorenz(gammas, kappas, sizes, reps, k_min: int = 3, cutoffs=("sqrt", "none"), n_hubs: int = 20,
+def scan_lorenz(gammas, kappas, sizes, reps, d_min: int = 3, cutoffs=("sqrt", "none"), n_hubs: int = 20,
                 f_max: float = 0.10, n_jobs: int | None = None, seed: int = 0, progress: bool = True):
     """
-    lorenz_measures (mean-field reference, with curves) on erased configuration graphs: for every cutoff ('sqrt': k_max =
-    sqrt(n); 'none': k_max = n - 1), size n, gamma and replicate, one graph shared by all kappas. reps is an int or a
+    lorenz_measures (mean-field reference, with curves) on erased configuration graphs: for every cutoff ('sqrt': d_max =
+    sqrt(n); 'none': d_max = n - 1), size n, gamma and replicate, one graph shared by all kappas. reps is an int or a
     dict {n: reps}. Runs in n_jobs processes (default: all CPUs but two), largest graphs first. Returns (df, curves): one
     row of df per (cutoff, n, gamma, rep, kappa), plus a 'cls' column (classify_localisation with default cutoffs), and
     curve arrays whose i-th row belongs to the i-th row of df.
@@ -606,7 +607,7 @@ def scan_lorenz(gammas, kappas, sizes, reps, k_min: int = 3, cutoffs=("sqrt", "n
     kappas = [float(k) for k in kappas]
     tasks = [(c, int(n), float(g), r) for n in sorted(sizes, reverse=True) for c in cutoffs for g in gammas
              for r in range(reps_of(n))]
-    tasks = [(n, g, r, k_min, c, kappas, n_hubs, f_max, seed) for c, n, g, r in tasks]
+    tasks = [(n, g, r, d_min, c, kappas, n_hubs, f_max, seed) for c, n, g, r in tasks]
     out = _run_parallel(_lorenz_scan_task, tasks, n_jobs, progress, label="[lorenz scan] ")
     df = pd.concat([o[0] for o in out], ignore_index=True)
     cur = {k: np.concatenate([o[1][k] for o in out]) for k in _CURVE_KEYS}
@@ -698,7 +699,7 @@ _EXACT_TERMS = 200          # power sums: exact over the first terms, midpoint i
 
 def _power_sum(s, a: float, b: float) -> np.ndarray:
     """
-    sum_{k=a}^{b} k^{-s} over the integers a <= k <= b (a, b >= 1, may be huge, up to ~1e300), for an array of exponents
+    sum_{d=a}^{b} d^{-s} over the integers a <= d <= b (a, b >= 1, may be huge, up to ~1e300), for an array of exponents
     s: exact over the first _EXACT_TERMS integers, then the midpoint integral of x^{-s} from m - 1/2 to b + 1/2 with the
     first Euler-Maclaurin correction (m the first integer of that part; relative error below 1e-11 for |s| <= 4).
     """
@@ -719,20 +720,20 @@ def _power_sum(s, a: float, b: float) -> np.ndarray:
     return out
 
 
-def typical_max_degree(gamma: float, n: float, k_min: int = 3, cutoff: str = "sqrt") -> float:
+def typical_max_degree(gamma: float, n: float, d_min: int = 3, cutoff: str = "sqrt") -> float:
     """
-    The typical largest of n degrees drawn from P(k) ~ k^-gamma on {k_min, ..., cap}, cap = sqrt(n) ('sqrt') or n - 1
-    ('none'): the largest k with n P(K >= k) >= 1 (cap if n P(K = cap) >= 1). n may be far beyond any graph (1e80).
+    The typical largest of n degrees drawn from P(d) ~ d^-gamma on {d_min, ..., cap}, cap = sqrt(n) ('sqrt') or n - 1
+    ('none'): the largest d with n P(D >= d) >= 1 (cap if n P(D = cap) >= 1). n may be far beyond any graph (1e80).
     """
     if cutoff not in ("none", "sqrt"):
         raise ValueError("cutoff must be 'none' or 'sqrt'.")
     cap = float(np.floor(np.sqrt(n))) if cutoff == "sqrt" else float(n) - 1.0
-    z = _power_sum(gamma, k_min, cap)[0]
-    tail = lambda k: n * _power_sum(gamma, k, cap)[0] / z                # n P(K >= k)
+    z = _power_sum(gamma, d_min, cap)[0]
+    tail = lambda d: n * _power_sum(gamma, d, cap)[0] / z                # n P(D >= d)
     if tail(cap) >= 1.0:
         return cap
-    lo, hi = float(k_min), cap                                          # tail(lo) = n >= 1 > tail(hi)
-    for _ in range(2000):                                               # bisection in log k, then in k
+    lo, hi = float(d_min), cap                                          # tail(lo) = n >= 1 > tail(hi)
+    for _ in range(2000):                                               # bisection in log d, then in d
         mid = np.floor(np.sqrt(lo * hi) if hi > 2.0 * lo else (lo + hi) / 2.0)
         if not lo < mid < hi:                                           # adjacent integers (or floats, beyond 2^53)
             break
@@ -740,32 +741,122 @@ def typical_max_degree(gamma: float, n: float, k_min: int = 3, cutoff: str = "sq
     return lo
 
 
-def hub_bulk_prediction(gammas, kappas, sizes, cutoff: str = "sqrt", k_min: int = 3) -> pd.DataFrame:
+def hub_bulk_prediction(gammas, kappas, sizes, cutoff: str = "sqrt", d_min: int = 3) -> pd.DataFrame:
     """
     Analytic (mean-field) estimates of the two candidates for the top eigenvalue of S_kappa = D^{-kappa/2} A D^{-kappa/2}
-    on an uncorrelated graph with power-law degrees P(k) ~ k^-gamma, k_min <= k <= k_max, without generating any graph:
-      star: the largest hub's star, sqrt(sum_j (k_max k_j)^-kappa) with the k_j drawn as neighbours (probability ~ k),
-            = sqrt(k_max^(1 - kappa) <k^(1 - kappa)> / <k>);
-      bulk: the collective (rank-one) mode, <k^(2 - kappa)> / <k>.
-    k_max is typical_max_degree (the sample's largest degree, so the moments are those of one graph, not of the ensemble
-    up to n - 1), and the moments are over {k_min, ..., k_max}. The hub wins when log_ratio = ln(star / bulk) > 0.
+    on an uncorrelated graph with power-law degrees P(d) ~ d^-gamma, d_min <= d <= d_max, without generating any graph:
+      star: the largest hub's star, sqrt(sum_j (d_max d_j)^-kappa) with the d_j drawn as neighbours (probability ~ d),
+            = sqrt(d_max^(1 - kappa) <d^(1 - kappa)> / <d>);
+      bulk: the collective (rank-one) mode, <d^(2 - kappa)> / <d>.
+    d_max is typical_max_degree (the sample's largest degree, so the moments are those of one graph, not of the ensemble
+    up to n - 1), and the moments are over {d_min, ..., d_max}. The hub wins when log_ratio = ln(star / bulk) > 0.
 
-    Comparing the growth with k_max (star ~ k_max^((1 - kappa)/2); bulk bounded for gamma > 3 - kappa, else
-    ~ k_max^(3 - kappa - gamma)) gives the large-n boundary gamma = (5 - kappa)/2 for kappa < 1, approached slowly
+    Comparing the growth with d_max (star ~ d_max^((1 - kappa)/2); bulk bounded for gamma > 3 - kappa, else
+    ~ d_max^(3 - kappa - gamma)) gives the large-n boundary gamma = (5 - kappa)/2 for kappa < 1, approached slowly
     (log n); near kappa = 1 the star's advantage vanishes and the crossing kappa tends to 1 only like 1 / log n. Mean
     field ignores the degree correlations of real or erased graphs; at finite size it overestimates the bulk when hubs
     exceed the structural cutoff (no cutoff, gamma < 3).
 
-    Returns one row per (n, gamma, kappa): n, gamma, kappa, k_max, star, bulk, log_ratio. sizes may be floats (1e80).
+    Returns one row per (n, gamma, kappa): n, gamma, kappa, d_max, star, bulk, log_ratio. sizes may be floats (1e80).
     """
     kappas = np.asarray(kappas, float)
     rows = []
     for n in sizes:
         for g in np.asarray(gammas, float):
-            km = typical_max_degree(g, n, k_min, cutoff)
-            m1 = _power_sum(g - 1.0, k_min, km)[0]
-            star = np.sqrt(km ** (1.0 - kappas) * _power_sum(g - 1.0 + kappas, k_min, km) / m1)
-            bulk = _power_sum(g - 2.0 + kappas, k_min, km) / m1
-            rows.append(pd.DataFrame({"n": float(n), "gamma": g, "kappa": kappas, "k_max": km, "star": star,
+            dm = typical_max_degree(g, n, d_min, cutoff)
+            m1 = _power_sum(g - 1.0, d_min, dm)[0]
+            star = np.sqrt(dm ** (1.0 - kappas) * _power_sum(g - 1.0 + kappas, d_min, dm) / m1)
+            bulk = _power_sum(g - 2.0 + kappas, d_min, dm) / m1
+            rows.append(pd.DataFrame({"n": float(n), "gamma": g, "kappa": kappas, "d_max": dm, "star": star,
                                       "bulk": bulk, "log_ratio": np.log(star / bulk)}))
     return pd.concat(rows, ignore_index=True)
+
+
+# ------------------------------------------------------------------- two-mode (hub + bulk) prediction
+def _two_mode(d_max: float, n: float, moment, kappas) -> dict:
+    """
+    The largest hub's star and the mean-field bulk mode of S_kappa = D^{-kappa/2} A D^{-kappa/2} treated as two coupled
+    modes. moment(e) returns the degree moments <d^e> for an array of exponents e; d_max is the hub's degree, n the number
+    of nodes. Returns arrays over kappas (see hub_bulk_two_mode for the columns and the derivation).
+    """
+    kap = np.atleast_1d(np.asarray(kappas, float))
+    m1 = moment(np.array([1.0]))[0]
+    m_2k, m_22k = moment(2.0 - kap), moment(2.0 - 2.0 * kap)
+    star_sq = d_max ** (1.0 - kap) * moment(1.0 - kap) / m1                  # bare star: H^(1-kappa) mu
+    star2_sq = star_sq + (m_22k - moment(1.0 - 2.0 * kap)) / m1              # + second neighbours: nu
+    bulk = m_2k / m1
+    beta = np.minimum(d_max ** (2.0 - kap) / (n * m1), bulk)                # the hub's own share of the bulk eigenvalue
+    rest = bulk - beta                                                      # bulk eigenvalue of the graph without the hub
+    coupling = bulk * beta                                                  # g^2, g = hub row . bulk vector
+    # top root of (x^2 - star2_sq)(x - rest) = coupling rest, as the largest eigenvalue of the companion matrix; it is
+    # real and at least max(star2, rest) (the cubic is -coupling rest <= 0 there and increases beyond)
+    comp = np.zeros((len(kap), 3, 3))
+    comp[:, 1, 0] = comp[:, 2, 1] = 1.0
+    comp[:, 0, 2], comp[:, 1, 2], comp[:, 2, 2] = -(star2_sq * rest - coupling * rest), star2_sq, rest
+    top = np.linalg.eigvals(comp).real.max(axis=1)
+    # weight sum v_i^2 = sum d_i^-kappa u_i^2 of the two parts of the eigenvector, per unit u_hub^2
+    p_star = d_max ** -kap + d_max ** (1.0 - kap) * (moment(1.0 - 2.0 * kap) / m1) / top ** 2
+    # top - rest, from the cubic itself where the direct difference cancels (deep in the bulk regime, huge n)
+    gap_star, gap_bulk = top ** 2 - star2_sq, top - rest
+    by_cubic = gap_star >= gap_bulk * top
+    gap_bulk = np.where(by_cubic, coupling * rest / np.where(by_cubic, gap_star, 1.0), gap_bulk)
+    p_bulk = coupling / gap_bulk ** 2 * m_22k / m_2k
+    share = p_star / (p_star + p_bulk)
+    w_mf = np.minimum((d_max ** (2.0 - 2.0 * kap) + d_max * moment(3.0 - 2.0 * kap) / m1) / (n * m_22k), 1.0)
+    return dict(kappa=kap, d_max=float(d_max), star=np.sqrt(star_sq), star2=np.sqrt(star2_sq), bulk=bulk, top=top,
+                share=share, w_mf=w_mf, dw=share * (1.0 - w_mf))
+
+
+def hub_bulk_two_mode(gammas, kappas, sizes, cutoff: str = "sqrt", d_min: int = 3) -> pd.DataFrame:
+    """
+    Analytic prediction of the top eigenvalue of S_kappa = D^{-kappa/2} A D^{-kappa/2} and of the weight of its
+    eigenvector on the largest hub's star, on an uncorrelated graph with power-law degrees P(d) ~ d^-gamma, without
+    generating any graph. H = d_max is the hub's degree. It refines hub_bulk_prediction (which only compares two
+    eigenvalues) in two ways.
+
+    1. Second neighbours. On a tree, eliminating the hub's second neighbours from the eigenvalue equations gives
+       lambda^2 = H^-kappa sum_j d_j^-kappa / (1 - sigma_j / lambda^2), sigma_j = d_j^-kappa sum_l d_l^-kappa the squared
+       star eigenvalue of neighbour j alone. To first order (neighbours and their neighbours drawn in proportion to their
+       degree) this adds a constant to the bare star: star2^2 = H^(1-kappa) mu + nu, with mu = <d^(1-kappa)> / <d> and
+       nu = (<d^(2-2 kappa)> - <d^(1-2 kappa)>) / <d>. At kappa = 0, nu is the branching ratio.
+    2. Coupling to the bulk. Eliminating every node but the hub is exact: lambda = s' (lambda - S_rest)^-1 s, s the hub's
+       row and S_rest the matrix without the hub. Short tree paths give star2^2 / lambda; the long paths are carried by
+       the top (mean-field) mode of S_rest, with eigenvalue rest = bulk - beta and squared coupling g^2 = bulk beta,
+       beta = H^(2-kappa) / (n <d>) being the hub's own share of bulk = <d^(2-kappa)> / <d>. Together,
+           (lambda^2 - star2^2) (lambda - rest) = bulk beta rest,
+       whose top root is above both star2 and rest (the two modes repel). The same elimination gives the eigenvector: a
+       part on the hub's star and a part along the bulk vector with amplitude g u_hub / (lambda - rest).
+
+    Returns one row per (n, gamma, kappa): n, gamma, kappa, d_max, star, star2, bulk, top (the two-mode top eigenvalue),
+    share (the star part's share of sum v_i^2, v the right eigenvector of D^-kappa A), w_mf (the mean-field weight of the
+    hub and its neighbours) and dw = share (1 - w_mf), the predicted excess weight of the hub's star over mean field,
+    comparable with dw_hub / dw_star of lorenz_measures. The hub class of classify_localisation needs dw >= 0.1.
+
+    One hub against the bulk: where several hubs of almost equal degree share the mode (multi-hub cells, mostly under the
+    sqrt cutoff) dw is overestimated, and it inherits the limits of mean field (no cutoff, gamma < 3). Tree-likeness
+    needs H^(3/2) q << n <d>, q the branching ratio; the links among the hub's neighbours enter only through the bulk
+    coupling. sizes may be floats far beyond any graph.
+    """
+    rows = []
+    for n in sizes:
+        for g in np.asarray(gammas, float):
+            dm = typical_max_degree(g, n, d_min, cutoff)
+            z = _power_sum(g, d_min, dm)[0]
+            out = _two_mode(dm, float(n), lambda e: _power_sum(g - np.asarray(e, float), d_min, dm) / z, kappas)
+            rows.append(pd.DataFrame({"n": float(n), "gamma": g, **out}))
+    cols = ["n", "gamma", "kappa", "d_max", "star", "star2", "bulk", "top", "share", "w_mf", "dw"]
+    return pd.concat(rows, ignore_index=True)[cols]
+
+
+def two_mode_from_degrees(degrees, kappas) -> pd.DataFrame:
+    """
+    The two-mode prediction of hub_bulk_two_mode from an observed degree sequence instead of a power law: the moments are
+    those of the sequence and the hub is its largest degree. One row per kappa: kappa, d_max, star, star2, bulk, top,
+    share, w_mf, dw. Same assumptions (uncorrelated, locally tree-like, one dominant hub), so on clustered real graphs it
+    is a reference, not an estimate.
+    """
+    d = np.asarray(degrees, float).ravel()
+    if d.size < 2 or d.min() < 1:
+        raise ValueError("degrees must hold at least two positive degrees.")
+    moment = lambda e: (d[None, :] ** np.asarray(e, float)[:, None]).mean(axis=1)
+    return pd.DataFrame(_two_mode(d.max(), float(d.size), moment, kappas))

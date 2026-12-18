@@ -21,7 +21,7 @@ def test_reference_fit(synthetic):
     # reference numbers of the module this was adapted from
     v, c = hist(synthetic)
     fit = pl_fit(v, c)
-    assert fit["kmin"] == 4 and fit["n_tail"] == 3000
+    assert fit["d_min"] == 4 and fit["n_tail"] == 3000
     assert fit["gamma"] == pytest.approx(2.727, abs=5e-4)
     assert compare(v, c, fit)["lognormal"]["R"] == pytest.approx(-0.140, abs=5e-3)
 
@@ -31,7 +31,7 @@ def test_pl_sample_recovers_exponent():
     x = pl_sample(2.5, 10, 50_000, rng)
     v, c = hist(x)
     assert x.min() >= 10
-    assert pl_fit(v, c, kmin=10)["gamma"] == pytest.approx(2.5, abs=0.03)
+    assert pl_fit(v, c, d_min=10)["gamma"] == pytest.approx(2.5, abs=0.03)
 
 
 def test_power_law_not_rejected(synthetic):
@@ -55,15 +55,15 @@ def test_one_sided_p():
 
 
 def test_drift_flat_on_power_law_and_rising_on_lognormal(synthetic, lognormal_degrees):
-    flat = [d["gamma"] for d in drift(*hist(synthetic)) if d["k"] >= 4]
+    flat = [r["gamma"] for r in drift(*hist(synthetic)) if r["d"] >= 4]
     assert max(flat) - min(flat) < 0.4
-    rising = [d["gamma"] for d in drift(*hist(lognormal_degrees)) if d["k"] >= 3]
+    rising = [r["gamma"] for r in drift(*hist(lognormal_degrees)) if r["d"] >= 3]
     assert rising[-1] - rising[0] > 1.0
 
 
 def test_analyse_and_verdicts(synthetic):
     o = analyse("synthetic", synthetic, B=20, reps=10, seed=11, verbose=False)
-    assert set(o) >= {"kmin", "gamma", "p_gof", "alternatives", "drift", "detectable"}
+    assert set(o) >= {"d_min", "gamma", "p_gof", "alternatives", "drift", "detectable"}
     v = verdicts(o)
     assert v["strict power law"] == "passes"
     assert v["log-normal"] == "ruled out"

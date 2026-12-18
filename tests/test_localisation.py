@@ -25,13 +25,13 @@ def test_adjacency_from_edges_erases_loops_and_repeats():
 
 
 def test_erased_configuration_adjacency_is_simple_connected_and_reproducible():
-    A = erased_configuration_adjacency(3000, 2.5, k_min=3, seed=1)
+    A = erased_configuration_adjacency(3000, 2.5, d_min=3, seed=1)
     assert (A != A.T).nnz == 0 and A.diagonal().sum() == 0 and set(np.unique(A.data)) == {1.0}
     assert largest_component(A)[0].shape == A.shape
     assert A.shape[0] > 2900 and np.median(_deg(A)) >= 3
-    B = erased_configuration_adjacency(3000, 2.5, k_min=3, seed=1)
+    B = erased_configuration_adjacency(3000, 2.5, d_min=3, seed=1)
     assert (A != B).nnz == 0
-    C = erased_configuration_adjacency(3000, 2.5, k_min=3, k_max=int(np.sqrt(3000)), seed=1)
+    C = erased_configuration_adjacency(3000, 2.5, d_min=3, d_max=int(np.sqrt(3000)), seed=1)
     assert _deg(C).max() <= int(np.sqrt(3000))
 
 
@@ -45,7 +45,7 @@ def test_max_kcore_finds_clique():
 
 
 def test_max_kcore_matches_networkx_on_random_graph():
-    A = erased_configuration_adjacency(2000, 2.3, k_min=2, seed=3)
+    A = erased_configuration_adjacency(2000, 2.3, d_min=2, seed=3)
     nodes, k = max_kcore(A)
     core = nx.core_number(nx.from_scipy_sparse_array(A))
     assert k == max(core.values())
@@ -53,7 +53,7 @@ def test_max_kcore_matches_networkx_on_random_graph():
 
 
 def test_rewiring_preserves_degrees_and_changes_edges():
-    A = erased_configuration_adjacency(2000, 2.5, k_min=3, seed=2)
+    A = erased_configuration_adjacency(2000, 2.5, d_min=3, seed=2)
     B = rewire_degree_preserving(A, swaps_per_edge=5, seed=0)
     if B.shape == A.shape:
         np.testing.assert_array_equal(np.sort(_deg(A)), np.sort(_deg(B)))
@@ -74,7 +74,7 @@ def _dense_reference(A, kappa):
 
 @pytest.mark.parametrize("kappa", [0.0, 0.4, 1.0])
 def test_extreme_eigenpairs_dense_and_sparse_match_direct_eigendecomposition(kappa, monkeypatch):
-    A = erased_configuration_adjacency(400, 2.4, k_min=2, seed=5)
+    A = erased_configuration_adjacency(400, 2.4, d_min=2, seed=5)
     ref = _dense_reference(A, kappa)
     for dense_max in (10_000, 10):                       # dense route, then forced ARPACK route
         monkeypatch.setattr(loc, "DENSE_MAX_N", dense_max)
@@ -85,7 +85,7 @@ def test_extreme_eigenpairs_dense_and_sparse_match_direct_eigendecomposition(kap
 
 
 def test_kappa_one_top_is_uniform_with_rho_one():
-    A = erased_configuration_adjacency(500, 2.2, k_min=2, seed=0)
+    A = erased_configuration_adjacency(500, 2.2, d_min=2, seed=0)
     s, v2 = extreme_eigenpairs(A, 1.0, ends=("top",))["top"]
     assert s == 1.0
     np.testing.assert_allclose(v2, 1 / A.shape[0])
@@ -116,7 +116,7 @@ def test_phi_ends_and_leading_end():
 
 
 def test_scan_and_summary_small():
-    df = scan_powerlaw([2.5, 3.5], [0.0, 1.0], sizes=[300, 1000, 3000], reps=2, k_min=3, n_jobs=1, progress=False)
+    df = scan_powerlaw([2.5, 3.5], [0.0, 1.0], sizes=[300, 1000, 3000], reps=2, d_min=3, n_jobs=1, progress=False)
     assert len(df) == 2 * 3 * 2 * 2 * 2
     s = summarise_scan(df, n_fit_min=300)
     assert len(s) == 2 * 2 * 2
@@ -129,14 +129,14 @@ def test_scan_and_summary_small():
 
 
 def test_scan_parallel_matches_serial():
-    kw = dict(gammas=[2.5], kappas=[0.0, 0.5], sizes=[500], reps=2, k_min=3, progress=False)
+    kw = dict(gammas=[2.5], kappas=[0.0, 0.5], sizes=[500], reps=2, d_min=3, progress=False)
     a = scan_powerlaw(n_jobs=1, **kw)
     b = scan_powerlaw(n_jobs=2, **kw)
     np.testing.assert_allclose(a["ipr"].to_numpy(), b["ipr"].to_numpy())
 
 
 def test_reference_graphs_measures_small():
-    A = erased_configuration_adjacency(400, 2.5, k_min=2, seed=7)
+    A = erased_configuration_adjacency(400, 2.5, d_min=2, seed=7)
     df = reference_graphs_measures(A, [0.0, 1.0], gamma=2.5, reps=2, swaps_per_edge=2, n_jobs=1)
     assert set(df["model"]) == {"real", "rewired", "powerlaw"}
     assert len(df) == (1 + 2 + 2) * 2 * 2
@@ -198,7 +198,7 @@ def test_mean_field_weights():
 
 
 def test_lorenz_measures_hub_regime_and_kappa_one():
-    A = erased_configuration_adjacency(20_000, 3.6, k_min=3, k_max=int(np.sqrt(20_000)), seed=4)
+    A = erased_configuration_adjacency(20_000, 3.6, d_min=3, d_max=int(np.sqrt(20_000)), seed=4)
     df, cur = lorenz_measures(A, [0.0, 1.0], curves=True)
     df["cls"] = classify_localisation(df)
     hub, flat = df.iloc[0], df.iloc[1]
@@ -243,7 +243,7 @@ def test_scan_lorenz_and_summary():
 
 
 def test_rewire_return_index_and_real_graph_lorenz():
-    A = erased_configuration_adjacency(400, 2.5, k_min=3, seed=7)
+    A = erased_configuration_adjacency(400, 2.5, d_min=3, seed=7)
     B, idx = rewire_degree_preserving(A, swaps_per_edge=2, seed=0, return_index=True)
     np.testing.assert_array_equal(_deg(B), _deg(A)[idx])
     out = real_graph_lorenz(A, [0.0, 1.0], reps=3, swaps_per_edge=2, n_jobs=1)
@@ -256,7 +256,7 @@ def test_rewire_return_index_and_real_graph_lorenz():
 
 
 def test_real_graph_lorenz_rewired_spread():
-    A = erased_configuration_adjacency(400, 2.5, k_min=3, seed=8)
+    A = erased_configuration_adjacency(400, 2.5, d_min=3, seed=8)
     out = real_graph_lorenz(A, [0.0, 0.5, 1.0], reps=3, swaps_per_edge=2, n_hubs=5, n_jobs=1)
     rc, rs = out["rewired_curves"], out["rewired_sets"]
     assert rc.shape == (3, 3, len(LORENZ_X_LOG))
@@ -296,10 +296,10 @@ def test_typical_max_degree_matches_direct_count(cutoff):
 def test_hub_bulk_prediction_matches_explicit_moments_and_limits():
     d = loc.hub_bulk_prediction([2.4, 3.5], [0.0, 0.5, 1.0], [10_000], cutoff="sqrt")
     for _, r in d.iterrows():                                         # the formulas, from explicit sums
-        k = np.arange(3, int(r.k_max) + 1, dtype=float)
+        k = np.arange(3, int(r.d_max) + 1, dtype=float)
         p = k ** -r.gamma
         m = lambda e: (p * k ** e).sum() / (p * k).sum()
-        assert r.star == pytest.approx(np.sqrt(r.k_max ** (1 - r.kappa) * m(1 - r.kappa)), rel=1e-9)
+        assert r.star == pytest.approx(np.sqrt(r.d_max ** (1 - r.kappa) * m(1 - r.kappa)), rel=1e-9)
         assert r.bulk == pytest.approx(m(2 - r.kappa), rel=1e-9)
     assert np.allclose(d.loc[d.kappa == 1.0, "bulk"], 1.0)              # kappa = 1: rho = 1, the bulk wins
     assert (d.loc[d.kappa == 1.0, "log_ratio"] < 0).all()
@@ -314,3 +314,52 @@ def test_hub_bulk_prediction_matches_explicit_moments_and_limits():
         assert (small.log_ratio < 0).all()                            # at 1e6 the bulk still wins at gamma = 2.4
     with pytest.raises(ValueError):
         loc.typical_max_degree(3.0, 1000, cutoff="other")
+
+
+def test_two_mode_solves_its_cubic_and_matches_explicit_moments():
+    d = loc.hub_bulk_two_mode([2.4, 3.5], [0.0, 0.3, 0.7, 1.0], [10_000, 1e80], cutoff="sqrt")
+    for _, r in d[d.n == 10_000].iterrows():                          # the formulas, from explicit sums
+        k = np.arange(3, int(r.d_max) + 1, dtype=float)
+        p = k ** -r.gamma
+        m = lambda e: (p * k ** e).sum() / (p * k).sum()
+        star2 = np.sqrt(r.d_max ** (1 - r.kappa) * m(1 - r.kappa) + m(2 - 2 * r.kappa) - m(1 - 2 * r.kappa))
+        assert r.star2 == pytest.approx(star2, rel=1e-9) and r.bulk == pytest.approx(m(2 - r.kappa), rel=1e-9)
+        beta = r.d_max ** (2 - r.kappa) / (10_000 * (p * k).sum() / p.sum())
+        rest = r.bulk - beta
+        assert (r.top ** 2 - star2 ** 2) * (r.top - rest) == pytest.approx(r.bulk * beta * rest, rel=1e-7, abs=1e-9)
+    assert (d.top >= np.maximum(d.star2, d.bulk) * (1 - 1e-9)).all()   # the two modes repel
+    assert (d.star2 >= d.star).all() and d.dw.between(0, 1).all() and d.share.between(0, 1).all()
+    same = loc.hub_bulk_prediction([2.4, 3.5], [0.0, 0.3, 0.7, 1.0], [10_000, 1e80], cutoff="sqrt")
+    assert np.allclose(d.star, same.star) and np.allclose(d.bulk, same.bulk)
+    assert (d.loc[d.kappa == 1.0, "dw"] < 0.02).all()                   # kappa = 1: no hub
+
+
+def test_two_mode_transition_is_wide_at_small_sizes():
+    kap = np.round(np.arange(0.0, 0.991, 0.01), 2)
+    gap = {}
+    for n in (1e3, 1e6):
+        d = loc.hub_bulk_two_mode([4.0], kap, [n], cutoff="sqrt")
+        crossing = d.loc[d.star2 > d.bulk, "kappa"].max()             # eigenvalue crossing
+        edge = d.loc[d.dw >= 0.1, "kappa"].max()                      # where the hub's star still holds 0.1 beyond mean field
+        assert edge >= crossing
+        gap[n] = edge - crossing
+    assert gap[1e3] > 0.2 and gap[1e6] < 0.05
+
+
+def test_two_mode_from_degrees_against_a_graph():
+    from scipy.sparse.linalg import eigsh
+    A = loc.erased_configuration_adjacency(10_000, 3.6, d_min=3, seed=0)        # no cutoff: one dominant hub
+    deg = np.asarray(A.sum(axis=1)).ravel()
+    hub = deg.argmax()
+    star = np.r_[hub, A[[hub]].indices]
+    pred = loc.two_mode_from_degrees(deg, [0.0, 0.3])
+    for _, r in pred.iterrows():
+        S = sp.diags(deg ** (-r.kappa / 2)) @ A @ sp.diags(deg ** (-r.kappa / 2))
+        lam, u = eigsh(S, k=1, which="LA")
+        p = deg ** -r.kappa * u[:, 0] ** 2
+        assert r.top == pytest.approx(lam[0], rel=0.03)
+        assert abs(r.top - lam[0]) < abs(max(r.star, r.bulk) - lam[0])   # better than the larger of the two estimates
+        assert abs(r.share + (1 - r.share) * r.w_mf - p[star].sum() / p.sum()) < 0.12
+    with pytest.raises(ValueError):
+        loc.two_mode_from_degrees([3, 0, 2], [0.5])
+

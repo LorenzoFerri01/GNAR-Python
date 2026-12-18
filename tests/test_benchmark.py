@@ -15,7 +15,7 @@ from gnar.utils.graphs import powerlaw_configuration_graph
 
 @pytest.fixture(scope="module")
 def data():
-    A = nx.to_scipy_sparse_array(powerlaw_configuration_graph(120, gamma=2.5, k_min=2, seed=1), format="csr")
+    A = nx.to_scipy_sparse_array(powerlaw_configuration_graph(120, gamma=2.5, d_min=2, seed=1), format="csr")
     np.random.seed(2)
     Y = KappaGNAR(A, alpha=0.3, b=0.5, kappa=0.5, mean=2.0).simulate(400)
     return A, Y
