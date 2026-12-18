@@ -363,3 +363,100 @@ def test_two_mode_from_degrees_against_a_graph():
     with pytest.raises(ValueError):
         loc.two_mode_from_degrees([3, 0, 2], [0.5])
 
+
+
+def test_link_probabilities_reproduce_the_degrees_and_stay_below_one():
+    deg = np.r_[np.full(300, 3), np.full(40, 12), 150, 250]                    # two hubs above sqrt(sum(deg)) = 43
+    d, n, P = loc.link_probabilities(deg)
+    np.testing.assert_array_equal(d, [3, 12, 150, 250])
+    np.testing.assert_array_equal(n, [300, 40, 1, 1])
+    np.testing.assert_allclose(P @ n - np.diag(P), d, rtol=1e-9)              # expected degree, self-pairs excluded
+    assert P.max() < 1 and 150 * 250 / deg.sum() > 1                           # where the rank-one mean field exceeds 1
+    flat = np.r_[np.full(900, 3), np.full(100, 6)]                             # no hub: the rank-one mean field
+    d, n, P = loc.link_probabilities(flat)
+    np.testing.assert_allclose(P, np.outer(d, d) / flat.sum(), rtol=0.02)
+    for bad in ([3, 0, 2], [5, 1, 1], [2]):
+        with pytest.raises(ValueError):
+            loc.link_probabilities(bad)
+
+
+def test_hub_star_from_degrees_is_exact_for_regular_graphs_and_at_kappa_one():
+    r = loc.hub_star_from_degrees([4] * 50, [0.0, 0.5, 1.0])
+    np.testing.assert_allclose(r.top, [4.0, 2.0, 1.0], rtol=1e-8)             # d^(1 - kappa)
+    np.testing.assert_allclose(r.dw, 0.0, atol=1e-9)
+    np.testing.assert_allclose(r.w_star, 5 / 50, rtol=1e-8)                   # the hub and its four neighbours
+    A = erased_configuration_adjacency(5000, 2.5, d_min=3, seed=2)             # heavy tail, no cutoff
+    r = loc.hub_star_from_degrees(_deg(A), [1.0]).iloc[0]
+    assert r.top == pytest.approx(1.0, abs=1e-6) and abs(r.dw) < 1e-6          # D^-1 A is row-stochastic
+
+
+def _planted_hub_graph(n, gamma, hub_degree, seed):
+    from gnar.utils.graphs import powerlaw_degree_sequence
+    rng = np.random.default_rng(seed)
+    deg = powerlaw_degree_sequence(n, gamma, d_min=3, d_max=int(np.sqrt(n)), rng=rng)
+    deg[0] = hub_degree
+    deg[0] += deg.sum() % 2
+    stubs = np.repeat(np.arange(n), deg)
+    rng.shuffle(stubs)
+    return largest_component(adjacency_from_edges(stubs[0::2], stubs[1::2], n))[0]
+
+
+@pytest.mark.parametrize("gamma, times_cutoff", [(3.5, 2.0), (3.5, 8.0), (2.6, 2.0), (2.6, 16.0)])
+def test_hub_star_from_degrees_against_graphs_with_a_planted_hub(gamma, times_cutoff):
+    # one hub clearly above the others; a hub of the size of its competitors is outside what the prediction covers
+    n, kappas = 20_000, [0.0, 0.4, 0.8]
+    base = _deg(_planted_hub_graph(n, gamma, 3, seed=5))
+    A = _planted_hub_graph(n, gamma, int(times_cutoff * np.sqrt(base.sum())), seed=5)
+    deg = _deg(A)
+    assert deg.max() / np.sqrt(deg.sum()) > 0.8 * min(times_cutoff, 6)         # the hub is where it was planted
+    pred = loc.hub_star_from_degrees(deg, kappas)
+    meas = loc.lorenz_measures(A, kappas)
+    two = loc.two_mode_from_degrees(deg, kappas)
+    for i, kap in enumerate(kappas):
+        top = extreme_eigenpairs(A, kap, ends=("top",))["top"][0]
+        assert pred.top[i] == pytest.approx(top, rel=0.04)
+        assert abs(pred.dw[i] - meas.dw_hub[i]) < 0.08
+    if times_cutoff >= 8:                                                      # where the rank-one mean field fails
+        top0 = extreme_eigenpairs(A, 0.0, ends=("top",))["top"][0]
+        assert abs(pred.top[0] - top0) < 0.3 * abs(two.top[0] - top0)
+        assert np.abs(pred.dw - meas.dw_hub).mean() < 0.3 * np.abs(two.dw - meas.dw_hub).mean()
+
+
+def test_scan_hub_star_predicts_the_graphs_of_scan_lorenz():
+    args = dict(gammas=[2.6, 3.6], kappas=[0.0, 0.5], sizes=[2000], reps=2, d_min=3, cutoffs=("sqrt", "none"), seed=3)
+    sim, _ = loc.scan_lorenz(**args, n_jobs=1, progress=False)
+    pred = loc.scan_hub_star(**args, n_jobs=1, progress=False)
+    keys = ["cutoff", "n", "gamma", "rep", "kappa"]
+    assert len(pred) == len(sim) == 16
+    pd.testing.assert_frame_equal(pred[keys], sim[keys])                       # same rows, same order
+    np.testing.assert_array_equal(pred.N, sim.N)                               # same graphs (same largest component)
+    A = loc._lorenz_scan_graph(2000, 3.6, 1, 3, "none", 3)
+    one = pred[(pred.cutoff == "none") & (pred.gamma == 3.6) & (pred.rep == 1)].reset_index(drop=True)
+    pd.testing.assert_frame_equal(one.drop(columns=["cutoff", "n", "gamma", "rep", "N"]),
+                                  loc.hub_star_from_degrees(_deg(A), [0.0, 0.5]))
+    with pytest.raises(ValueError):
+        loc.scan_hub_star([3.0], [0.0], [100], 1, cutoffs=("log",))
+
+
+def test_hub_star_from_degrees_gives_the_configuration_model_eigenvalue_without_hubs():
+    # Dionigi, Garlaschelli, Hazra, den Hollander (2023): E[lambda_1] = m2/m1 + m1 m3 / m2^2 - 1 for fixed degrees
+    # (m_k = sum d^k), one less than with independent links; the fixed-degree term of the prediction must supply the -1
+    d = np.random.default_rng(0).integers(20, 61, 20_000).astype(float)
+    m1, m2, m3 = d.sum(), (d ** 2).sum(), (d ** 3).sum()
+    top = loc.hub_star_from_degrees(d, [0.0]).top[0]
+    assert top == pytest.approx(m2 / m1 + m1 * m3 / m2 ** 2 - 1, abs=0.02)
+
+
+def test_hub_star_from_degrees_tends_to_the_planted_hub_limit():
+    # Martin, Zhang & Newman (2014): random graph of mean degree c plus one hub of degree d > c (c + 1), N -> infinity:
+    # top eigenvalue d / sqrt(d - c), weight of the hub (d - 2c) / (2d - 2c)
+    deg = np.maximum(np.random.default_rng(1).poisson(10, 100_000), 1).astype(float)
+    c = deg.mean()
+    for d in (300.0, 1000.0):
+        deg[0] = d
+        r = loc.hub_star_from_degrees(deg, [0.0]).iloc[0]
+        assert r.top == pytest.approx(d / np.sqrt(d - c), rel=0.01)
+        assert r.w_hub == pytest.approx((d - 2 * c) / (2 * d - 2 * c), abs=0.01)
+    deg[0] = 60.0                                                              # below the threshold: the collective mode
+    r = loc.hub_star_from_degrees(deg, [0.0]).iloc[0]
+    assert r.w_hub < 0.01 and r.top == pytest.approx((deg ** 2).sum() / deg.sum(), rel=0.02)

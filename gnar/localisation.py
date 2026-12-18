@@ -25,6 +25,13 @@ Lorenz-curve measures of the top eigenvector (the slowest mode when alpha >= 0 a
 - the excess weight dw_S = w_S - w_S(reference) on a node set S: a hub star (hub + neighbours), the union of the stars of
   the largest hubs, the max K-core (lorenz_measures), and the classes hub / multi-hub / core / below mean field built on
   them (classify_localisation).
+
+Predictions of the top eigenvalue and of the largest hub's star weight from the degrees alone, with no graph:
+- hub_bulk_prediction, hub_bulk_two_mode, two_mode_from_degrees: closed forms built on the rank-one mean field
+  p_ij = d_i d_j / (N <d>). Valid for one dominant hub below the structural cutoff sqrt(<d> N);
+- hub_star_from_degrees: the same question with the link probabilities of a simple graph, p_ij = x_i x_j / (1 + x_i x_j)
+  (link_probabilities), which stay below 1. It covers hubs above the structural cutoff and takes any degree sequence, at
+  the price of a small numerical eigenproblem over the distinct degrees.
 """
 from __future__ import annotations
 
@@ -36,7 +43,7 @@ import numpy as np
 import pandas as pd
 import scipy.sparse as sp
 from scipy.sparse.csgraph import connected_components
-from scipy.sparse.linalg import ArpackNoConvergence, eigsh
+from scipy.sparse.linalg import ArpackNoConvergence, eigs, eigsh
 
 from gnar.utils.graphs import powerlaw_degree_sequence
 
@@ -46,7 +53,7 @@ __all__ = ["largest_component", "adjacency_from_edges", "erased_configuration_ad
            "lorenz_curve", "lorenz_index", "concentration_L", "half_weight_fraction", "lorenz_measures",
            "classify_localisation", "scan_lorenz", "summarise_lorenz", "real_graph_lorenz", "LORENZ_X_LIN",
            "LORENZ_X_LOG", "LOCALISATION_CLASSES", "typical_max_degree", "hub_bulk_prediction", "hub_bulk_two_mode",
-           "two_mode_from_degrees"]
+           "two_mode_from_degrees", "link_probabilities", "hub_star_from_degrees", "scan_hub_star"]
 
 DENSE_MAX_N = 2000          # below this size, eigenproblems are solved densely (exact, both ends at once)
 _THREAD_VARS = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS")
@@ -577,11 +584,16 @@ def classify_localisation(df: pd.DataFrame, dL_cut: float = 0.1, dw_cut: float =
     return pd.Series(np.select([hub, multi, core, below], list(LOCALISATION_CLASSES[:4]), "none"), index=df.index)
 
 
-def _lorenz_scan_task(task):
-    n, gamma, rep, d_min, cutoff, kappas, n_hubs, f_max, seed = task
+def _lorenz_scan_graph(n, gamma, rep, d_min, cutoff, seed) -> sp.csr_array:
+    """The graph of one (cutoff, n, gamma, rep) of scan_lorenz; scan_hub_star regenerates the same graphs."""
     ss = np.random.SeedSequence([seed, int(round(gamma * 1000)), n, rep, d_min, 0 if cutoff == "none" else 1])
     d_max = None if cutoff == "none" else int(np.sqrt(n))
-    A = erased_configuration_adjacency(n, gamma, d_min=d_min, d_max=d_max, seed=np.random.default_rng(ss))
+    return erased_configuration_adjacency(n, gamma, d_min=d_min, d_max=d_max, seed=np.random.default_rng(ss))
+
+
+def _lorenz_scan_task(task):
+    n, gamma, rep, d_min, cutoff, kappas, n_hubs, f_max, seed = task
+    A = _lorenz_scan_graph(n, gamma, rep, d_min, cutoff, seed)
     df, cur = lorenz_measures(A, kappas, n_hubs=n_hubs, f_max=f_max, curves=True)
     df.insert(0, "rep", rep)
     df.insert(0, "gamma", gamma)
@@ -860,3 +872,153 @@ def two_mode_from_degrees(degrees, kappas) -> pd.DataFrame:
         raise ValueError("degrees must hold at least two positive degrees.")
     moment = lambda e: (d[None, :] ** np.asarray(e, float)[:, None]).mean(axis=1)
     return pd.DataFrame(_two_mode(d.max(), float(d.size), moment, kappas))
+
+
+# ------------------------------------------------- prediction from the degrees with simple-graph link probabilities
+_RESONANCE_FLOOR = 0.02     # smallest allowed lam^2 - v_j, as a share of lam^2, in a neighbour's propagator
+
+
+def link_probabilities(degrees, tol: float = 1e-11, max_iter: int = 20_000):
+    """
+    Link probabilities of the maximum-entropy simple graph with the given expected degrees (Park & Newman 2003):
+    p_ij = x_i x_j / (1 + x_i x_j), with x fixed by sum_{j != i} p_ij = d_i. Nodes of equal degree share their x, so the
+    problem is solved over the distinct degrees. For d_i d_j << sum(d) it reduces to the mean field d_i d_j / sum(d);
+    unlike it, it never exceeds 1.
+
+    Returns (d, n, P): the distinct degrees in increasing order, the number of nodes of each, and P[a, b], the probability
+    of a link between a node of degree d[a] and a node of degree d[b].
+    """
+    deg = np.asarray(degrees, float).ravel()
+    if deg.size < 2 or deg.min() < 1 or deg.max() > deg.size - 1:
+        raise ValueError("degrees must hold at least two degrees between 1 and N - 1.")
+    d, n = np.unique(deg, return_counts=True)
+    n = n.astype(float)
+    x = d / np.sqrt((d * n).sum())
+    for _ in range(max_iter):
+        ratio = x[None, :] / (1.0 + x[:, None] * x[None, :])                 # p_ab / x_a
+        new = d / (ratio @ n - np.diag(ratio))                               # self-pairs excluded
+        done = np.max(np.abs(new - x) / x) < tol
+        x = new if done else 0.5 * (x + new)
+        if done:
+            break
+    else:
+        raise RuntimeError("link_probabilities did not converge.")
+    xx = x[:, None] * x[None, :]
+    return d, n, xx / (1.0 + xx)
+
+
+def _top_real_eigenpair(R, v0=None):
+    """Largest real eigenvalue of a (non-symmetric, entrywise mostly positive) matrix and its eigenvector, taken >= 0."""
+    if R.shape[0] > 400:
+        try:
+            ev, vec = eigs(R, k=1, which="LR", v0=v0, tol=1e-10)
+            return ev[0].real, np.abs(vec[:, 0].real)
+        except ArpackNoConvergence:
+            pass
+    ev, vec = np.linalg.eig(R)
+    i = ev.real.argmax()
+    return ev[i].real, np.abs(vec[:, i].real)
+
+
+def _hub_star_one(d, n, P, kappa: float) -> dict:
+    """hub_star_from_degrees for one kappa, given the degree classes and their link probabilities."""
+    h2 = d ** (-kappa)
+    h = np.sqrt(h2)
+    S = h[:, None] * P * h[None, :]                       # mean of S_kappa between classes
+    B = P * (1.0 - P)                                     # variance of a link
+    V = B @ n
+    E = h2[:, None] * B * h2[None, :]                     # variance of an entry of S_kappa
+    v = E @ n                                             # v_j: summed over the links of one node
+    k = len(d) - 1                                        # the hub: the largest degree
+
+    def matrix(lam):
+        gap = lam ** 2 - v[None, :] + E
+        G = lam / np.maximum(gap, _RESONANCE_FLOOR * lam ** 2)      # G[a, b]: a class-b node, its link to a removed
+        back = (E * G) @ n                                          # walks i -> j -> i
+        C = ((h[:, None] * B * G * h2[None, :]) * (n / V)[None, :]) @ (B * h[None, :])   # i -> j -> k, fixed degrees
+        R = S * n[None, :] - np.diag(np.diag(S)) + np.diag(back) - C * n[None, :]
+        return R, G, bool((gap < _RESONANCE_FLOOR * lam ** 2).any())
+
+    lam = 1.05 * max(_top_real_eigenpair(S * n[None, :])[0], np.sqrt(v.max()))
+    u = None
+    for _ in range(400):
+        R, G, clipped = matrix(lam)
+        ev, u = _top_real_eigenpair(R, u)
+        if abs(ev - lam) < 1e-9 * lam:
+            break
+        lam = 0.5 * (lam + ev)
+    c = h * u
+    Sc = B @ (n * c)
+    Gn = lam / np.maximum(lam ** 2 - v, _RESONANCE_FLOOR * lam ** 2)          # propagator with no link removed
+    var = np.zeros(len(d))
+    for _ in range(4):                                    # spread of u within a class, fed by its neighbours' second moments
+        var = h2 * Gn ** 2 * np.maximum(B @ (n * (c ** 2 + h2 * var)) - Sc ** 2 / V, 0.0)
+    total = (n * h2 * (u ** 2 + var)).sum()
+    g = c[k] - Sc / V                                     # the hub's amplitude against a node's other neighbours
+    mu = u + (1.0 - P[:, k]) * h * G[k, :] * g            # mean amplitude of a node, given that it is linked to the hub
+    cvar = np.maximum(var - h2 * Gn ** 2 * B[:, k] * g ** 2, 0.0)
+    m = n.copy()
+    m[k] -= 1.0
+    w_hub = h2[k] * (u[k] ** 2 + var[k]) / total
+    w_star = w_hub + (m * P[:, k] * h2 * (mu ** 2 + cvar)).sum() / total
+    e = 2.0 - 2.0 * kappa
+    w_mf = (d[k] ** e + (m * P[:, k] * d ** e).sum()) / (n * d ** e).sum()
+    return dict(kappa=float(kappa), d_max=float(d[k]), top=lam, w_hub=w_hub, w_star=w_star, w_mf=w_mf, dw=w_star - w_mf,
+                clipped=clipped)
+
+
+def hub_star_from_degrees(degrees, kappas) -> pd.DataFrame:
+    """
+    Prediction, from a degree sequence alone, of the top eigenvalue of S_kappa = D^{-kappa/2} A D^{-kappa/2} and of the
+    weight of the largest hub's star (the hub and its neighbours) in the top eigenvector of D^{-kappa} A.
+
+    The graph is replaced by the simple-graph ensemble of link_probabilities. S_kappa is split into its mean and a
+    fluctuation, and the fluctuation is kept to second order: for the mean amplitude u_a of the nodes of each degree,
+
+        lam u = S_mean u + (V(lam) - C(lam)) u,
+
+    V the return walks i -> j -> i through the variance of a link, C the walks i -> j -> k through the covariance of two
+    links of j (negative: the degree of j is fixed; with it the row-stochastic case kappa = 1 gives lam = 1 exactly).
+    Both carry the propagator of j with its own return walks, lam / (lam^2 - v_j) (second neighbours of i). The star
+    weight then uses the mean amplitude of a node given that it is linked to the hub. Heuristic: no degree correlations
+    beyond those forced by the degrees, no clustering, and only the largest hub's star is followed (with several hubs of
+    similar size it does not say which one wins).
+
+    Columns, one row per kappa: kappa, d_max, top (eigenvalue), w_hub (weight of the hub alone), w_star, w_mf (weight of
+    the same expected star under the mean-field vector p_i ~ d_i^{2(1 - kappa)}), dw = w_star - w_mf (the prediction of
+    dw_hub in lorenz_measures) and clipped (True if a propagator hit its floor: another hub nearly resonant).
+    """
+    d, n, P = link_probabilities(degrees)
+    return pd.DataFrame([_hub_star_one(d, n, P, float(kap)) for kap in np.atleast_1d(np.asarray(kappas, float))])
+
+
+def _hub_star_scan_task(task) -> pd.DataFrame:
+    n, gamma, rep, d_min, cutoff, kappas, seed = task
+    deg = _degrees(_lorenz_scan_graph(n, gamma, rep, d_min, cutoff, seed))
+    df = hub_star_from_degrees(deg, kappas)
+    df.insert(0, "N", len(deg))
+    df.insert(0, "rep", rep)
+    df.insert(0, "gamma", gamma)
+    df.insert(0, "n", n)
+    df.insert(0, "cutoff", cutoff)
+    return df
+
+
+def scan_hub_star(gammas, kappas, sizes, reps, d_min: int = 3, cutoffs=("sqrt", "none"), n_jobs: int | None = None,
+                  seed: int = 0, progress: bool = True) -> pd.DataFrame:
+    """
+    hub_star_from_degrees on the degree sequence of every graph of scan_lorenz called with the same gammas, sizes, reps,
+    d_min, cutoffs and seed (the graphs are regenerated from the same seeds; only their degrees are used). One row per
+    (cutoff, n, gamma, rep, kappa), sorted like the table of scan_lorenz, with N and the columns of hub_star_from_degrees:
+    dw is the prediction of dw_hub there.
+    """
+    for c in cutoffs:
+        if c not in ("none", "sqrt"):
+            raise ValueError("cutoffs must be 'none' or 'sqrt'.")
+    n_jobs = n_jobs or max(1, (os.cpu_count() or 2) - 2)
+    reps_of = (lambda n: reps[n]) if isinstance(reps, dict) else (lambda n: reps)
+    kappas = [float(k) for k in kappas]
+    tasks = [(int(n), float(g), r, d_min, c, kappas, seed) for n in sorted(sizes, reverse=True) for c in cutoffs
+             for g in gammas for r in range(reps_of(n))]
+    out = _run_parallel(_hub_star_scan_task, tasks, n_jobs, progress, label="[hub star scan] ")
+    return pd.concat(out, ignore_index=True).sort_values(["cutoff", "n", "gamma", "rep", "kappa"]).reset_index(drop=True)
