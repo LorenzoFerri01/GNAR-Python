@@ -53,7 +53,7 @@ __all__ = ["largest_component", "adjacency_from_edges", "erased_configuration_ad
            "lorenz_curve", "lorenz_index", "concentration_L", "half_weight_fraction", "lorenz_measures",
            "classify_localisation", "scan_lorenz", "summarise_lorenz", "real_graph_lorenz", "LORENZ_X_LIN",
            "LORENZ_X_LOG", "LOCALISATION_CLASSES", "typical_max_degree", "hub_bulk_prediction", "hub_bulk_two_mode",
-           "two_mode_from_degrees", "link_probabilities", "hub_star_from_degrees", "scan_hub_star"]
+           "two_mode_from_degrees", "link_probabilities", "hub_star_from_degrees", "scan_hub_star", "sender_weights", "SIDES"]
 
 DENSE_MAX_N = 2000          # below this size, eigenproblems are solved densely (exact, both ends at once)
 _THREAD_VARS = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS")
@@ -415,11 +415,34 @@ LOCALISATION_CLASSES = ("hub", "multi-hub", "core", "below mean field", "none")
 _CURVE_KEYS = ("y_lin", "y_log", "ref_lin", "ref_log", "y_rel")
 
 
-def mean_field_weights(deg, kappa: float) -> np.ndarray:
-    """The mean-field (annealed) top eigenvector weights of D^{-kappa} A: p_i ~ k_i^{2(1 - kappa)}, normalised to sum 1.
-    (On an uncorrelated graph S_kappa is close to rank one with eigenvector u_i ~ k_i^{1 - kappa/2}, and v = D^{-kappa/2} u.)"""
-    q = np.asarray(deg, float) ** (2.0 * (1.0 - kappa))
+SIDES = ("receivers", "senders")
+
+
+def _check_side(side: str) -> None:
+    if side not in SIDES:
+        raise ValueError("side must be 'receivers' or 'senders'.")
+
+
+def mean_field_weights(deg, kappa: float, side: str = "receivers") -> np.ndarray:
+    """The mean-field (annealed) top eigenvector weights of D^{-kappa} A, normalised to sum 1: for the receivers (right
+    eigenvector) p_i ~ d_i^{2(1 - kappa)}; for the senders (left eigenvector, sender_weights) l_i ~ d_i^2 at every kappa.
+    (On an uncorrelated graph S_kappa is close to rank one with eigenvector u_i ~ d_i^{1 - kappa/2}; v = D^{-kappa/2} u
+    and w = D^{kappa/2} u.)"""
+    _check_side(side)
+    q = np.asarray(deg, float) ** (2.0 * (1.0 - kappa) if side == "receivers" else 2.0)
     return q / q.sum()
+
+
+def sender_weights(deg, receiver_weights, kappa: float) -> np.ndarray:
+    """
+    Weights of the LEFT top eigenvector of D^{-kappa} A from those of the right one. The left eigenvector is
+    w = D^kappa v, so l_i = w_i^2 / sum(w^2) ~ d_i^{2 kappa} v_i^2. In kappa-NAR the slowest mode is the exact AR(1)
+    factor f_t = w'(X_t - mu), driven by w' eps_t: l_i is the share of that driving noise that enters at node i (the
+    senders), as v_i^2 is the share of the mode's variance that node i carries (the receivers). receiver_weights may have
+    zeros (nodes left out); the result sums to 1.
+    """
+    w = np.asarray(deg, float) ** (2.0 * kappa) * np.asarray(receiver_weights, float)
+    return w / w.sum()
 
 
 def _norm(p) -> np.ndarray:
@@ -502,6 +525,7 @@ def _lorenz_row(p, q, N, stars, union, core, f_max, curves):
     excess = np.array([p[s].sum() - q[s].sum() for s in stars])
     size = np.array([len(s) / N for s in stars])
     row.update(f_hub=size[0], w_hub=p[stars[0]].sum(), dw_hub=excess[0])          # the largest hub's star
+    row.update(w_node=p[stars[0][0]], dw_node=p[stars[0][0]] - q[stars[0][0]])    # the largest hub alone
     ok = size <= f_max
     if ok.any():                                                                  # best star among the small enough
         b = int(np.flatnonzero(ok)[np.argmax(excess[ok])])
@@ -523,7 +547,7 @@ def _lorenz_row(p, q, N, stars, union, core, f_max, curves):
 
 
 def lorenz_measures(A, kappas, reference=None, weights=None, n_hubs: int = 20, f_max: float = 0.10,
-                    curves: bool = False):
+                    curves: bool = False, side: str = "receivers"):
     """
     Lorenz-curve measures of the top eigenvector of D^{-kappa} A, for every kappa.
 
@@ -533,7 +557,7 @@ def lorenz_measures(A, kappas, reference=None, weights=None, n_hubs: int = 20, f
       kappa, N, core_k; L, L_ref, dL = L - L_ref; n50, n50_ref (N50 / N); rel_index (2 x area between the Lorenz curve
       of p relative to q and the bisector);
       for node sets S, f_S (fraction of nodes), w_S (weight of p) and dw_S = w_S - (weight of q):
-        hub   = the largest hub and its neighbours (whatever its size);
+        hub   = the largest hub and its neighbours (whatever its size); also w_node, dw_node for the hub alone;
         star  = the hub star with the largest dw among the n_hubs largest hubs whose star has <= f_max of the nodes
                 (star_rank = its rank, 0 and NaN if none qualifies);
         union = the stars of the m largest hubs together, m (m_union) the largest number <= n_hubs keeping the union
@@ -542,7 +566,11 @@ def lorenz_measures(A, kappas, reference=None, weights=None, n_hubs: int = 20, f
     With curves=True also returns a dict of float32 arrays, one row per kappa: y_lin / y_log = Lorenz curve of p at the node
     fractions LORENZ_X_LIN / LORENZ_X_LOG, ref_lin / ref_log the same for q, y_rel = cumulative share of p at cumulative
     shares LORENZ_X_LIN of q (nodes sorted by p / q).
+
+    side='senders' measures the left eigenvector instead (sender_weights), against the mean-field senders l_i ~ d_i^2;
+    weights and reference, when given, must then already be sender weights.
     """
+    _check_side(side)
     A = _csr(A)
     deg = _degrees(A)
     N = len(deg)
@@ -550,8 +578,13 @@ def lorenz_measures(A, kappas, reference=None, weights=None, n_hubs: int = 20, f
     rows, cur = [], {k: [] for k in _CURVE_KEYS}
     for i, kappa in enumerate(kappas):
         kappa = float(kappa)
-        p = _norm(weights[i]) if weights is not None else extreme_eigenpairs(A, kappa, ends=("top",))["top"][1]
-        q = mean_field_weights(deg, kappa) if reference is None else _norm(reference[i])
+        if weights is not None:
+            p = _norm(weights[i])
+        else:
+            p = extreme_eigenpairs(A, kappa, ends=("top",))["top"][1]
+            if side == "senders":
+                p = sender_weights(deg, p, kappa)
+        q = mean_field_weights(deg, kappa, side) if reference is None else _norm(reference[i])
         row, c = _lorenz_row(p, q, N, stars, union, core, f_max, curves)
         rows.append(dict(kappa=kappa, N=N, core_k=core_k, **row))
         if curves:
@@ -592,9 +625,9 @@ def _lorenz_scan_graph(n, gamma, rep, d_min, cutoff, seed) -> sp.csr_array:
 
 
 def _lorenz_scan_task(task):
-    n, gamma, rep, d_min, cutoff, kappas, n_hubs, f_max, seed = task
+    n, gamma, rep, d_min, cutoff, kappas, n_hubs, f_max, seed, side = task
     A = _lorenz_scan_graph(n, gamma, rep, d_min, cutoff, seed)
-    df, cur = lorenz_measures(A, kappas, n_hubs=n_hubs, f_max=f_max, curves=True)
+    df, cur = lorenz_measures(A, kappas, n_hubs=n_hubs, f_max=f_max, curves=True, side=side)
     df.insert(0, "rep", rep)
     df.insert(0, "gamma", gamma)
     df.insert(0, "n", n)
@@ -603,14 +636,16 @@ def _lorenz_scan_task(task):
 
 
 def scan_lorenz(gammas, kappas, sizes, reps, d_min: int = 3, cutoffs=("sqrt", "none"), n_hubs: int = 20,
-                f_max: float = 0.10, n_jobs: int | None = None, seed: int = 0, progress: bool = True):
+                f_max: float = 0.10, n_jobs: int | None = None, seed: int = 0, progress: bool = True,
+                side: str = "receivers"):
     """
-    lorenz_measures (mean-field reference, with curves) on erased configuration graphs: for every cutoff ('sqrt': d_max =
+    lorenz_measures (mean-field reference, with curves; side as there) on erased configuration graphs: for every cutoff ('sqrt': d_max =
     sqrt(n); 'none': d_max = n - 1), size n, gamma and replicate, one graph shared by all kappas. reps is an int or a
     dict {n: reps}. Runs in n_jobs processes (default: all CPUs but two), largest graphs first. Returns (df, curves): one
     row of df per (cutoff, n, gamma, rep, kappa), plus a 'cls' column (classify_localisation with default cutoffs), and
     curve arrays whose i-th row belongs to the i-th row of df.
     """
+    _check_side(side)
     for c in cutoffs:
         if c not in ("none", "sqrt"):
             raise ValueError("cutoffs must be 'none' or 'sqrt'.")
@@ -619,7 +654,7 @@ def scan_lorenz(gammas, kappas, sizes, reps, d_min: int = 3, cutoffs=("sqrt", "n
     kappas = [float(k) for k in kappas]
     tasks = [(c, int(n), float(g), r) for n in sorted(sizes, reverse=True) for c in cutoffs for g in gammas
              for r in range(reps_of(n))]
-    tasks = [(n, g, r, d_min, c, kappas, n_hubs, f_max, seed) for c, n, g, r in tasks]
+    tasks = [(n, g, r, d_min, c, kappas, n_hubs, f_max, seed, side) for c, n, g, r in tasks]
     out = _run_parallel(_lorenz_scan_task, tasks, n_jobs, progress, label="[lorenz scan] ")
     df = pd.concat([o[0] for o in out], ignore_index=True)
     cur = {k: np.concatenate([o[1][k] for o in out]) for k in _CURVE_KEYS}
@@ -638,8 +673,8 @@ def summarise_lorenz(df: pd.DataFrame, dL_cut: float = 0.1, dw_cut: float = 0.1,
     d = df.assign(cls=classify_localisation(df, dL_cut, dw_cut, f_max))
     keys = ["cutoff", "n", "gamma", "kappa"]
     num = ["N", "L", "L_ref", "dL", "w_hub", "w_star", "w_union", "w_core", "dw_hub", "dw_star", "dw_union", "dw_core",
-           "f_hub", "f_union", "f_core"]
-    out = d.groupby(keys)[num].mean()
+           "f_hub", "f_union", "f_core", "w_node", "dw_node"]
+    out = d.groupby(keys)[[c for c in num if c in d]].mean()        # tables made before a measure existed lack it
     out.insert(0, "graphs", d.groupby(keys).size())
     shares = pd.crosstab([d[k] for k in keys], d["cls"], normalize="index")
     for c in LOCALISATION_CLASSES:
@@ -664,8 +699,10 @@ def _real_task(task):
 
 
 def real_graph_lorenz(A, kappas, reps: int = 20, swaps_per_edge: float = 10, n_hubs: int = 20, f_max: float = 0.10,
-                      n_jobs: int | None = None, seed: int = 0, progress: bool = False) -> dict:
+                      n_jobs: int | None = None, seed: int = 0, progress: bool = False, side: str = "receivers") -> dict:
     """
+    side='senders': everything below for the left eigenvector (sender_weights; mean-field reference l_i ~ d_i^2).
+
     Lorenz-curve measures of a real graph against two references: the mean-field vector and the node-wise mean of the
     top eigenvector over `reps` degree-preserving rewirings of A (Maslov-Sneppen, swaps_per_edge accepted swaps per edge;
     every node keeps its degree, so the rewired eigenvectors can be averaged node by node; a node dropped from the largest
@@ -683,12 +720,18 @@ def real_graph_lorenz(A, kappas, reps: int = 20, swaps_per_edge: float = 10, n_h
     n_jobs = n_jobs or max(1, (os.cpu_count() or 2) - 2)
     tasks = [(A, r, kappas, swaps_per_edge, seed) for r in range(-1, reps)]
     out = dict(_run_parallel(_real_task, tasks, n_jobs, progress, label="[rewiring] "))
+    _check_side(side)
     P_real = out[-1]
     P_rw = np.stack([out[r] for r in range(reps)])                              # rep, kappa, node
+    if side == "senders":                                                       # rewiring keeps every degree
+        deg = _degrees(A)
+        P_real = np.stack([sender_weights(deg, P_real[i], k) for i, k in enumerate(kappas)])
+        P_rw = np.stack([[sender_weights(deg, P_rw[r, i], k) for i, k in enumerate(kappas)] for r in range(reps)])
     q_rw = P_rw.mean(axis=0)
     frames, curves = [], {}
     for name, ref in (("mean field", None), ("rewired", q_rw)):
-        df, cur = lorenz_measures(A, kappas, reference=ref, weights=P_real, n_hubs=n_hubs, f_max=f_max, curves=True)
+        df, cur = lorenz_measures(A, kappas, reference=ref, weights=P_real, n_hubs=n_hubs, f_max=f_max, curves=True,
+                                  side=side)
         df.insert(0, "reference", name)
         frames.append(df)
         curves[name] = cur
@@ -953,18 +996,21 @@ def _hub_star_one(d, n, P, kappa: float) -> dict:
     var = np.zeros(len(d))
     for _ in range(4):                                    # spread of u within a class, fed by its neighbours' second moments
         var = h2 * Gn ** 2 * np.maximum(B @ (n * (c ** 2 + h2 * var)) - Sc ** 2 / V, 0.0)
-    total = (n * h2 * (u ** 2 + var)).sum()
     g = c[k] - Sc / V                                     # the hub's amplitude against a node's other neighbours
     mu = u + (1.0 - P[:, k]) * h * G[k, :] * g            # mean amplitude of a node, given that it is linked to the hub
     cvar = np.maximum(var - h2 * Gn ** 2 * B[:, k] * g ** 2, 0.0)
     m = n.copy()
     m[k] -= 1.0
-    w_hub = h2[k] * (u[k] ** 2 + var[k]) / total
-    w_star = w_hub + (m * P[:, k] * h2 * (mu ** 2 + cvar)).sum() / total
-    e = 2.0 - 2.0 * kappa
-    w_mf = (d[k] ** e + (m * P[:, k] * d ** e).sum()) / (n * d ** e).sum()
-    return dict(kappa=float(kappa), d_max=float(d[k]), top=lam, w_hub=w_hub, w_star=w_star, w_mf=w_mf, dw=w_star - w_mf,
-                clipped=clipped)
+    out = dict(kappa=float(kappa), d_max=float(d[k]), top=lam)
+    # weight of a node: v^2 = d^-kappa u^2 for the receivers, w^2 = d^kappa u^2 for the senders (w = D^kappa v)
+    for tag, per_u2, e in (("", h2, 2.0 - 2.0 * kappa), ("_send", d ** kappa, 2.0)):
+        total = (n * per_u2 * (u ** 2 + var)).sum()
+        w_hub = per_u2[k] * (u[k] ** 2 + var[k]) / total
+        w_star = w_hub + (m * P[:, k] * per_u2 * (mu ** 2 + cvar)).sum() / total
+        w_mf = (d[k] ** e + (m * P[:, k] * d ** e).sum()) / (n * d ** e).sum()
+        out.update({f"w_hub{tag}": w_hub, f"w_star{tag}": w_star, f"w_mf{tag}": w_mf, f"dw{tag}": w_star - w_mf})
+    out["clipped"] = clipped
+    return out
 
 
 def hub_star_from_degrees(degrees, kappas) -> pd.DataFrame:
@@ -984,9 +1030,12 @@ def hub_star_from_degrees(degrees, kappas) -> pd.DataFrame:
     beyond those forced by the degrees, no clustering, and only the largest hub's star is followed (with several hubs of
     similar size it does not say which one wins).
 
-    Columns, one row per kappa: kappa, d_max, top (eigenvalue), w_hub (weight of the hub alone), w_star, w_mf (weight of
-    the same expected star under the mean-field vector p_i ~ d_i^{2(1 - kappa)}), dw = w_star - w_mf (the prediction of
-    dw_hub in lorenz_measures) and clipped (True if a propagator hit its floor: another hub nearly resonant).
+    Columns, one row per kappa: kappa, d_max, top (eigenvalue); for the receivers (right eigenvector, v_i^2) w_hub
+    (weight of the hub alone), w_star, w_mf (weight of the same expected star under the mean-field vector
+    p_i ~ d_i^{2(1 - kappa)}) and dw = w_star - w_mf (the prediction of dw_hub in lorenz_measures); the same four for the
+    senders (left eigenvector, w_i^2 = d_i^{2 kappa} v_i^2; mean field l_i ~ d_i^2) as w_hub_send, w_star_send, w_mf_send,
+    dw_send (the prediction of dw_hub in lorenz_measures(side='senders')); and clipped (True if a propagator hit its
+    floor: another hub nearly resonant).
     """
     d, n, P = link_probabilities(degrees)
     return pd.DataFrame([_hub_star_one(d, n, P, float(kap)) for kap in np.atleast_1d(np.asarray(kappas, float))])

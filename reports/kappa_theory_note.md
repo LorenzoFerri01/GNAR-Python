@@ -17,7 +17,10 @@ not results that have been reviewed.*
    $\sqrt{\langle d\rangle N}$ (section 6.3). A numerical version built on the link probabilities of a simple graph
    does it for hubs of any size: in the transition region its mean error on the hub's excess weight is 0.03, and it
    places the boundary within 0.03 in $\kappa$ (section 6.6).
-5. **The large-$N$ boundary $\gamma = (5-\kappa)/2$ is approached only logarithmically**, so the finite-size boundary is
+5. **The nodes that feed the leading mode (senders) are not the nodes that carry it (receivers).** In mean field
+   the senders are $\propto d^2$ at every $\kappa$; on a hub-localised graph the hub's share of the mode's noise rises
+   with $\kappa$ to a peak above 0.9 just before the crossover, while its share of the variance decays (section 5.1).
+6. **The large-$N$ boundary $\gamma = (5-\kappa)/2$ is approached only logarithmically**, so the finite-size boundary is
    the relevant one for any real network (section 6.4).
 
 Each result carries one of these labels:
@@ -286,6 +289,65 @@ At $\kappa = 1$ it is the degree-weighted average of the series.
 
 **Remark.** With node-specific noise variances $\sigma_j^2$, the sender shares become proportional to
 $\sigma_j^2 w_j^2$ and the receiver profile is unchanged.
+
+### 5.1 The senders on power-law and real graphs
+
+The study of the receivers (notebook `kappa_lorenz`, section 6 below) repeated on the senders: notebook
+`kappa_senders`, same 836 graphs, same measures, with the mean-field senders $d_j^2/\sum_i d_i^2$ as reference.
+Simulation results unless labelled.
+
+**Result 5.3 (Heuristic): in mean field one node can feed the mode at every $\kappa$.** The mean-field share of the
+largest hub as a sender is $H^2/\sum_i d_i^2 = H^2/(N\langle d^2\rangle)$, whatever $\kappa$ is, and it is exact at
+$\kappa = 1$. For a power law with $\gamma < 3$, $\langle d^2\rangle \sim H^{3-\gamma}$:
+
+| Cutoff | $H$ | Hub's share $H^2/(N\langle d^2\rangle)$ |
+|---|---|---|
+| none | $N^{1/(\gamma-1)}$ | of order 1: $H^{\gamma-1}/N$ does not depend on $N$ |
+| $\sqrt N$ | $N^{1/2}$ | $N^{-(3-\gamma)/2} \to 0$ |
+
+For $\gamma > 3$ the share vanishes in both cases. In the scan, without the cutoff and for $\gamma \le 2.8$, the share at
+$\kappa = 1$ is 0.12–0.49 at every size from $10^3$ to $10^6$, with no trend in $N$; with the cutoff it is below 0.035 and falls with $N$. So in plain NAR on a
+scale-free graph with $\gamma < 3$ and no cutoff, a fixed fraction of the slow mode's noise enters at one node, while
+every node carries the same share of its variance.
+
+**What the scan shows.**
+- **The senders are more concentrated than the receivers** in every graph and at every $\kappa$ in $(0, 1)$: mean $L$
+  1.84 against 0.88. At $\kappa = 1$ their $L$ is that of $d^2$ (0.5–2.5 with the cutoff, up to 5.0 without), not 0.
+- **The hub region is the receivers', about 0.05 further in $\kappa$.** The $\kappa$ at which the largest hub's star
+  loses its excess weight ($\Delta w$ through 0.1) is larger by 0.06 on average; 99% of the rows that are "hub" for the
+  receivers are "hub" for the senders.
+- **Inside the hub region the weight moves onto the hub itself.** As a receiver the largest hub starts at its
+  $\kappa = 0$ share and decays. As a sender it rises to a peak just before the crossover and then drops to its
+  mean-field value: at $\gamma = 3.6$ without the cutoff the peak is 0.30, 0.51, 0.76, 0.92 for $N = 10^3, \dots, 10^6$
+  (at $\kappa = 0.2$ to $0.6$), against a receiver share of 0.07 at $\kappa = 0.5$, $N = 10^6$. This is the star's
+  mirror (table above) on a graph.
+- **An excess over mean field has no room where Result 5.3 applies.** Without the cutoff the mean-field senders put
+  more than half of the weight on the largest hub's star in 42–49% of the rows (all of them for $\gamma \le 2.4$). There
+  the classes built on $\Delta w$ are uninformative and the senders are at or below mean field ($\Delta L \le 0$).
+
+**The prediction of section 6.6 for the senders.** The solution $\bar u$ is the same; a node's weight is
+$d^{\kappa} \bar u^2$ instead of $d^{-\kappa} \bar u^2$ and the reference is $d^2$ (`hub_star_from_degrees`, columns
+`*_send`). Against the scan: mean error of $\Delta w$ in the transition 0.037 (receivers 0.031), no bias, correlation
+0.95; boundary within 0.05 in $\kappa$ at the level 0.1 and 0.02 at 0.5; the hub's own share within 0.010
+(correlation 0.994). Nothing was refitted for the senders.
+
+**Real graphs** (against 20 degree-preserving rewirings, at $\hat\kappa$).
+
+| Graph | $L$ senders (receivers) | $\Delta L$ senders (receivers) | Half of the senders' weight is on |
+|---|---|---|---|
+| WikiMaths | 0.81 (0.44–0.50) | 0.05–0.06 (0.13–0.14) | 8% of the pages |
+| Airports | 0.64–0.73 (0.02–0.22) | 0.00 (0.00) | 9–10% of the airports |
+| Bluesky | 1.54 (0.84–0.85) | 0.09 (0.25) | 1.3% of the users |
+| Gowalla | 3.25–3.33 (1.16–1.32) | −0.40 to −0.42 (+0.66 to +0.69) | 7 to 9 users |
+
+- The senders are close to $d^2$, and the structure beyond the degrees shows less in them than in the receivers,
+  except on the dense core of WikiMaths and Bluesky, which keeps the same excess (0.08–0.09 and 0.13).
+- Gowalla reverses: more hub-localised than its rewirings as receivers, less concentrated as senders. Its largest hub
+  holds 51% of $\sum_i d_i^2$ and supplies 0.34–0.36 of the noise, against 0.55 in the rewired graphs. Not explained.
+
+**Limit.** All of this is for one innovation variance. By the remark above, node-specific variances reweight the
+senders by $\sigma_j^2$, and in the datasets of this project the low-degree nodes are the noisier ones, which works
+against the tilt $d^{2\kappa}$. Not studied.
 
 ## 6. Where the leading eigenvector sits: the hub boundary
 

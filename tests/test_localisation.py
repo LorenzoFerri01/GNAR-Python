@@ -460,3 +460,66 @@ def test_hub_star_from_degrees_tends_to_the_planted_hub_limit():
     deg[0] = 60.0                                                              # below the threshold: the collective mode
     r = loc.hub_star_from_degrees(deg, [0.0]).iloc[0]
     assert r.w_hub < 0.01 and r.top == pytest.approx((deg ** 2).sum() / deg.sum(), rel=0.02)
+
+
+def test_sender_weights_are_the_left_eigenvector():
+    A = erased_configuration_adjacency(300, 2.8, d_min=2, seed=4)
+    deg = _deg(A)
+    for kap in (0.0, 0.4, 1.0):
+        W = (deg ** -kap)[:, None] * A.toarray()
+        ev, left = np.linalg.eig(W.T)                                          # left eigenvectors of D^-kappa A
+        w = np.abs(left[:, ev.real.argmax()].real)
+        p = extreme_eigenpairs(A, kap, ends=("top",))["top"][1]
+        np.testing.assert_allclose(loc.sender_weights(deg, p, kap), w ** 2 / (w ** 2).sum(), atol=1e-9)
+    np.testing.assert_allclose(loc.sender_weights(deg, np.full(len(deg), 1.0), 1.0), deg ** 2 / (deg ** 2).sum())
+    np.testing.assert_allclose(loc.mean_field_weights(deg, 0.3, "senders"), deg ** 2 / (deg ** 2).sum())
+    with pytest.raises(ValueError):
+        loc.mean_field_weights(deg, 0.3, "left")
+
+
+def test_lorenz_measures_for_senders():
+    H, kappas = 200, [0.0, 0.5, 1.0]
+    star = _adj(nx.star_graph(H))                                              # node 0 is the hub
+    s = lorenz_measures(star, kappas, side="senders")
+    np.testing.assert_allclose(s.w_node, [H ** k / (1 + H ** k) for k in kappas], rtol=1e-9)   # hub: mainly a sender
+    r = lorenz_measures(star, kappas)
+    np.testing.assert_allclose(r.w_node, [1 / (1 + H ** k) for k in kappas], rtol=1e-9)        # and less of a receiver
+    A = erased_configuration_adjacency(3000, 3.5, d_min=3, seed=1)
+    deg = _deg(A)
+    r, s = lorenz_measures(A, kappas), lorenz_measures(A, kappas, side="senders")
+    cols = ["L", "dL", "w_hub", "dw_hub", "w_node"]
+    np.testing.assert_allclose(s.loc[0, cols].astype(float), r.loc[0, cols].astype(float), atol=1e-12)   # kappa = 0
+    assert s.L_ref.nunique() == 1                                              # mean-field senders: d^2 at every kappa
+    assert abs(s.dL[2]) < 1e-9 and abs(s.dw_hub[2]) < 1e-9                     # kappa = 1: exactly d^2
+    assert s.w_node[2] == pytest.approx(deg.max() ** 2 / (deg ** 2).sum())
+    assert s.L[1] > r.L[1] and s.w_node[1] > r.w_node[1]                       # senders lean to high degree
+    with pytest.raises(ValueError):
+        lorenz_measures(A, kappas, side="both")
+
+
+def test_scans_and_real_graph_measures_for_senders():
+    args = dict(gammas=[3.5], kappas=[0.0, 0.5], sizes=[1500], reps=1, cutoffs=("sqrt",), seed=2, n_jobs=1, progress=False)
+    rec, snd = scan_lorenz(**args)[0], scan_lorenz(**args, side="senders")[0]
+    A = loc._lorenz_scan_graph(1500, 3.5, 0, 3, "sqrt", 2)
+    direct = lorenz_measures(A, [0.0, 0.5], side="senders")
+    np.testing.assert_allclose(snd[["L", "dL", "dw_hub", "w_node"]], direct[["L", "dL", "dw_hub", "w_node"]], atol=1e-10)
+    assert snd.L[1] > rec.L[1]
+    out = real_graph_lorenz(A, [0.0, 0.5], reps=2, swaps_per_edge=2, n_jobs=1, side="senders")
+    mf = out["measures"][out["measures"].reference == "mean field"].reset_index(drop=True)
+    np.testing.assert_allclose(mf[["L", "dL", "dw_hub"]], direct[["L", "dL", "dw_hub"]], atol=1e-10)
+    rw = out["measures"][out["measures"].reference == "rewired"]
+    assert np.isfinite(rw[["L", "dL"]].to_numpy()).all()
+
+
+@pytest.mark.parametrize("gamma, times_cutoff", [(3.5, 2.0), (3.5, 8.0), (2.6, 2.0), (2.6, 16.0)])
+def test_hub_star_from_degrees_senders_against_graphs_with_a_planted_hub(gamma, times_cutoff):
+    n, kappas = 20_000, [0.0, 0.4, 0.8]
+    base = _deg(_planted_hub_graph(n, gamma, 3, seed=5))
+    A = _planted_hub_graph(n, gamma, int(times_cutoff * np.sqrt(base.sum())), seed=5)
+    pred = loc.hub_star_from_degrees(_deg(A), kappas)
+    meas = loc.lorenz_measures(A, kappas, side="senders")
+    assert pred.dw_send[0] == pytest.approx(pred.dw[0], abs=1e-12)             # kappa = 0: senders are receivers
+    np.testing.assert_allclose(pred.dw_send, meas.dw_hub, atol=0.08)
+    np.testing.assert_allclose(pred.w_hub_send, meas.w_node, atol=0.08)
+    r = loc.hub_star_from_degrees([4] * 50, [0.0, 0.5, 1.0])
+    np.testing.assert_allclose(r.dw_send, 0.0, atol=1e-9)
